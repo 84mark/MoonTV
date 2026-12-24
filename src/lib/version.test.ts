@@ -13,7 +13,10 @@ describe('repository version check', () => {
   });
 
   it('reads the maintained repository without a third-party proxy', async () => {
-    fetchMock.mockResolvedValue({ ok: true, text: async () => CURRENT_VERSION });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      text: async () => CURRENT_VERSION,
+    });
     expect(await checkForUpdates()).toBe(UpdateStatus.NO_UPDATE);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe(
@@ -21,8 +24,33 @@ describe('repository version check', () => {
     );
   });
 
+  it('shares concurrent requests and checks again after completion', async () => {
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, text: async () => CURRENT_VERSION })
+      .mockResolvedValueOnce({ ok: true, text: async () => '20990101000000' });
+
+    const results = await Promise.all([checkForUpdates(), checkForUpdates()]);
+    expect(results).toEqual([UpdateStatus.NO_UPDATE, UpdateStatus.NO_UPDATE]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await checkForUpdates()).toBe(UpdateStatus.HAS_UPDATE);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows retries after a failed check', async () => {
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, text: async () => 'invalid' })
+      .mockResolvedValueOnce({ ok: true, text: async () => CURRENT_VERSION });
+
+    expect(await checkForUpdates()).toBe(UpdateStatus.FETCH_FAILED);
+    expect(await checkForUpdates()).toBe(UpdateStatus.NO_UPDATE);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('recognizes a newer version', async () => {
-    fetchMock.mockResolvedValue({ ok: true, text: async () => '20990101000000' });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      text: async () => '20990101000000',
+    });
     expect(await checkForUpdates()).toBe(UpdateStatus.HAS_UPDATE);
   });
 

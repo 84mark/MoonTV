@@ -2,7 +2,7 @@
 
 'use client';
 
-const CURRENT_VERSION = '20261110175528';
+const CURRENT_VERSION = '20261225013921';
 
 // 版本检查结果枚举
 export enum UpdateStatus {
@@ -15,11 +15,23 @@ export enum UpdateStatus {
 const VERSION_CHECK_URL =
   'https://raw.githubusercontent.com/84mark/MoonTV/main/VERSION.txt';
 
+let pendingCheck: Promise<UpdateStatus> | null = null;
+
 /**
  * 检查是否有新版本可用
  * @returns Promise<UpdateStatus> - 返回版本检查状态
  */
-export async function checkForUpdates(): Promise<UpdateStatus> {
+export function checkForUpdates(): Promise<UpdateStatus> {
+  // Desktop and mobile menus mount together. Share only the active request.
+  if (!pendingCheck) {
+    pendingCheck = requestUpdateStatus().finally(() => {
+      pendingCheck = null;
+    });
+  }
+  return pendingCheck;
+}
+
+async function requestUpdateStatus(): Promise<UpdateStatus> {
   try {
     const version = await fetchVersionFromUrl(VERSION_CHECK_URL);
     return version ? compareVersions(version) : UpdateStatus.FETCH_FAILED;

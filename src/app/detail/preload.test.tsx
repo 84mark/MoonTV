@@ -1,14 +1,12 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import type { ReactNode } from 'react';
-
+import DetailPage from './page';
 import type {
   PlaybackPreparation,
   PlaybackPreparationState,
 } from '@/lib/playback-preload';
 import { preparePlayback } from '@/lib/playback-preload';
 import type { SearchResult } from '@/lib/types';
-
-import DetailPage from './page';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
 
 jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams('title=电影&year=2026'),
@@ -34,12 +32,10 @@ const source: SearchResult = {
   poster: '',
 };
 beforeEach(() => {
-  global.fetch = jest
-    .fn()
-    .mockResolvedValue({
-      ok: true,
-      json: async () => ({ subject: null, candidates: [] }),
-    });
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ subject: null, candidates: [] }),
+  });
   session = {
     id: 'handoff',
     createdAt: 0,
@@ -97,7 +93,7 @@ it('keeps a fast click enabled, forwards first measured source, then switches th
     await screen.findByText(/测速完成，将使用最快片源：B/)
   ).toBeInTheDocument();
 });
-it('greys out playback after every source has no speed and offers a fresh detection action', async () => {
+it('keeps playback and a fresh probe available when no speed was measured', async () => {
   render(<DetailPage />);
   act(() =>
     listener({
@@ -108,10 +104,15 @@ it('greys out playback after every source has no speed and offers a fresh detect
       completed: 1,
     })
   );
-  expect(screen.getByRole('button', { name: /暂无可用片源/ })).toBeDisabled();
   expect(
-    screen.queryByRole('link', { name: /立即播放/ })
-  ).not.toBeInTheDocument();
+    screen.getByText('暂未检测到可用片源，仍可尝试播放')
+  ).toBeInTheDocument();
+  const href = screen
+    .getByRole('link', { name: /立即播放/ })
+    .getAttribute('href');
+  expect(href).toMatch(/^\/play\?/);
+  expect(href).toContain('preload=handoff');
+  expect(href).not.toContain('source=');
   fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
   expect(preparePlayback).toHaveBeenLastCalledWith(expect.any(String), true);
   await screen.findByRole('heading', { name: '剧情简介' });
