@@ -31,9 +31,9 @@
 
 <details>
   <summary>点击查看项目截图</summary>
-  <img src="public/screenshot1.png" alt="项目截图" style="max-width:600px">
-  <img src="public/screenshot2.png" alt="项目截图" style="max-width:600px">
-  <img src="public/screenshot3.png" alt="项目截图" style="max-width:600px">
+  <img src="docs/screenshots/screenshot1.png" alt="项目截图" style="max-width:600px">
+  <img src="docs/screenshots/screenshot2.png" alt="项目截图" style="max-width:600px">
+  <img src="docs/screenshots/screenshot3.png" alt="项目截图" style="max-width:600px">
 </details>
 
 ## 🗺 目录
