@@ -1,12 +1,13 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { SearchResult } from '@/lib/types';
-import { getVideoResolutionFromM3u8 } from '@/lib/utils';
-import type { VideoProbeResult } from '@/lib/video-probe';
+import { getVideoResolutionFromM3u8, VideoProbeResult } from '@/lib/video-probe';
 
 import EpisodeSelector from './EpisodeSelector';
 
-jest.mock('@/lib/utils', () => ({ getVideoResolutionFromM3u8: jest.fn() }));
+jest.mock('@/lib/video-probe', () => ({
+  getVideoResolutionFromM3u8: jest.fn(),
+}));
 
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ push: jest.fn() }),

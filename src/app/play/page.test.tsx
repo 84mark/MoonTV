@@ -1,10 +1,10 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
-import { getAllPlayRecords } from '@/lib/db.client';
+import { getAllPlayRecords, savePlayRecord } from '@/lib/db.client';
 import { rememberEpisode } from '@/lib/episode-progress';
 import { getPreparedPlayback } from '@/lib/playback-preload';
-import { getVideoResolutionFromM3u8 } from '@/lib/utils';
+import { getVideoResolutionFromM3u8 } from '@/lib/video-probe';
 
 import PlayPage from './page';
 
@@ -16,6 +16,8 @@ const mockPlayers: Array<{
   handlers: Map<string, (event?: unknown) => void>;
   switch?: string;
   currentTime?: number;
+  duration?: number;
+  destroy: jest.Mock;
 }> = [];
 jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(query),
@@ -64,12 +66,16 @@ jest.mock('@/components/EpisodeSelector', () => ({
   __esModule: true,
   default: () => null,
 }));
-jest.mock('@/lib/utils', () => ({
+jest.mock('@/lib/video-probe', () => ({
+  ...jest.requireActual('@/lib/video-probe'),
   getVideoResolutionFromM3u8: jest.fn(),
+}));
+jest.mock('@/lib/utils', () => ({
   processImageUrl: (url: string) => url,
 }));
 jest.mock('@/lib/db.client', () => ({
   getAllPlayRecords: jest.fn(),
+  savePlayRecord: jest.fn(),
   generateStorageKey: (source: string, id: string) => `${source}+${id}`,
   getSkipConfig: async () => null,
   isFavorited: async () => false,
@@ -340,4 +346,23 @@ it('does not treat a decoded video paused by autoplay policy as a failed source'
   } finally {
     jest.useRealTimers();
   }
+});
+
+it('offers channel selection and saves the last position before releasing the player', async () => {
+  query = 'title=剧集&year=2026&source=a&id=1&episode=3';
+  const { unmount } = render(<PlayPage />);
+  await waitFor(() => expect(mockPlayers).toHaveLength(1));
+  expect(mockPlayer.mock.calls[0][0].settings).toContainEqual(
+    expect.objectContaining({ name: 'audio-channel' })
+  );
+  const player = mockPlayers[0];
+  player.currentTime = 42;
+  player.duration = 1800;
+  unmount();
+  expect(savePlayRecord).toHaveBeenCalledWith(
+    'a',
+    '1',
+    expect.objectContaining({ index: 3, play_time: 42 })
+  );
+  expect(player.destroy).toHaveBeenCalledTimes(1);
 });

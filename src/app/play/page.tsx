@@ -8,6 +8,7 @@ import { Heart } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useRef, useState } from 'react';
 
+import { audioChannelSetting } from '@/lib/audio-channel';
 import {
   deleteFavorite,
   deletePlayRecord,
@@ -32,8 +33,12 @@ import { getPreparedPlayback } from '@/lib/playback-preload';
 import { DownloadMeter } from '@/lib/playback-stats';
 import { firstMeasuredSource } from '@/lib/source-selection';
 import { SearchResult } from '@/lib/types';
-import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
-import { qualityForWidth, VideoProbeResult } from '@/lib/video-probe';
+import { processImageUrl } from '@/lib/utils';
+import {
+  getVideoResolutionFromM3u8,
+  qualityForWidth,
+  VideoProbeResult,
+} from '@/lib/video-probe';
 
 import DoubanComments from '@/components/DoubanComments';
 import EpisodeSelector from '@/components/EpisodeSelector';
@@ -44,8 +49,14 @@ import PlaybackStats from '@/components/PlaybackStats';
 // 扩展 HTMLVideoElement 类型以支持 hls 属性
 declare global {
   interface HTMLVideoElement {
-    hls?: any;
+    hls?: Hls;
   }
+}
+
+function releaseHls(video: HTMLVideoElement) {
+  const hls = video.hls;
+  delete video.hls;
+  hls?.destroy();
 }
 
 function PlayPageClient() {
@@ -57,9 +68,6 @@ function PlayPageClient() {
   // 状态变量（State）
   // -----------------------------------------------------------------------------
   const [loading, setLoading] = useState(true);
-  const [, setLoadingStage] = useState<
-    'searching' | 'preferring' | 'fetching' | 'ready'
-  >('searching');
   const [loadingMessage, setLoadingMessage] = useState('正在搜索播放源...');
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<SearchResult | null>(null);
@@ -80,12 +88,7 @@ function PlayPageClient() {
   const skipConfigRef = useRef(skipConfig);
   useEffect(() => {
     skipConfigRef.current = skipConfig;
-  }, [
-    skipConfig,
-    skipConfig.enable,
-    skipConfig.intro_time,
-    skipConfig.outro_time,
-  ]);
+  }, [skipConfig]);
 
   // 跳过检查的时间间隔控制
   const lastSkipCheckRef = useRef(0);
@@ -131,7 +134,7 @@ function PlayPageClient() {
   );
   const [measuredEpisodeIndex, setMeasuredEpisodeIndex] =
     useState(currentEpisodeIndex);
-  const downloadMeter = useRef(new DownloadMeter()).current;
+  const [downloadMeter] = useState(() => new DownloadMeter());
   const [statsTarget, setStatsTarget] = useState<{
     container: HTMLElement;
     video: HTMLVideoElement;
@@ -212,16 +215,20 @@ function PlayPageClient() {
   >('initing');
 
   // 播放进度保存相关
-  const saveIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const lastSaveTimeRef = useRef<number>(0);
 
   const artPlayerRef = useRef<any>(null);
   const artRef = useRef<HTMLDivElement | null>(null);
+  const destroyPlayer = () => {
+    const player = artPlayerRef.current;
+    if (!player) return;
+    releaseHls(player.video);
+    player.destroy();
+    artPlayerRef.current = null;
+  };
+
   useEffect(() => {
-    if (error && artPlayerRef.current) {
-      artPlayerRef.current.destroy();
-      artPlayerRef.current = null;
-    }
+    if (error) destroyPlayer();
   }, [error]);
 
   const [playbackFailure, setPlaybackFailure] = useState(false);
@@ -246,14 +253,6 @@ function PlayPageClient() {
     );
     setPlaybackFailure(true);
   };
-  useEffect(() => {
-    playbackMounted.current = true;
-    return () => {
-      playbackMounted.current = false;
-      artPlayerRef.current?.destroy();
-      artPlayerRef.current = null;
-    };
-  }, []);
   useEffect(() => {
     setPlaybackFailure(false);
     setPlaybackError('');
@@ -405,64 +404,14 @@ function PlayPageClient() {
     try {
       setSkipConfig(newConfig);
       if (!newConfig.enable && !newConfig.intro_time && !newConfig.outro_time) {
+        // Keep the existing menu callbacks when resetting these three values.
+        const menu = artPlayerRef.current?.setting;
+        if (menu) {
+          menu.find('跳过片头片尾').switch = false;
+          menu.find('设置片头').tooltip = '设置片头时间';
+          menu.find('设置片尾').tooltip = '设置片尾时间';
+        }
         await deleteSkipConfig(currentSourceRef.current, currentIdRef.current);
-        artPlayerRef.current.setting.update({
-          name: '跳过片头片尾',
-          html: '跳过片头片尾',
-          switch: skipConfigRef.current.enable,
-          onSwitch: function (item: any) {
-            const newConfig = {
-              ...skipConfigRef.current,
-              enable: !item.switch,
-            };
-            handleSkipConfigChange(newConfig);
-            return !item.switch;
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片头',
-          html: '设置片头',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="12" r="2" fill="#ffffff"/><path d="M9 12L17 12" stroke="#ffffff" stroke-width="2"/><path d="M17 6L17 18" stroke="#ffffff" stroke-width="2"/></svg>',
-          tooltip:
-            skipConfigRef.current.intro_time === 0
-              ? '设置片头时间'
-              : `${formatTime(skipConfigRef.current.intro_time)}`,
-          onClick: function () {
-            const currentTime = artPlayerRef.current?.currentTime || 0;
-            if (currentTime > 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                intro_time: currentTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `${formatTime(currentTime)}`;
-            }
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片尾',
-          html: '设置片尾',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7 6L7 18" stroke="#ffffff" stroke-width="2"/><path d="M7 12L15 12" stroke="#ffffff" stroke-width="2"/><circle cx="19" cy="12" r="2" fill="#ffffff"/></svg>',
-          tooltip:
-            skipConfigRef.current.outro_time >= 0
-              ? '设置片尾时间'
-              : `-${formatTime(-skipConfigRef.current.outro_time)}`,
-          onClick: function () {
-            const outroTime =
-              -(
-                artPlayerRef.current?.duration -
-                artPlayerRef.current?.currentTime
-              ) || 0;
-            if (outroTime < 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                outro_time: outroTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `-${formatTime(-outroTime)}`;
-            }
-          },
-        });
       } else {
         await saveSkipConfig(
           currentSourceRef.current,
@@ -470,7 +419,6 @@ function PlayPageClient() {
           newConfig
         );
       }
-      console.log('跳过片头片尾配置已保存:', newConfig);
     } catch (err) {
       console.error('保存跳过片头片尾配置失败:', err);
     }
@@ -671,7 +619,6 @@ function PlayPageClient() {
       newUrl.searchParams.delete('prefer');
       window.history.replaceState(window.history.state, '', newUrl.toString());
       startup.mark('创建播放器');
-      setLoadingStage('ready');
       setLoading(false);
       const shouldMeasure =
         optimizationEnabled &&
@@ -740,7 +687,6 @@ function PlayPageClient() {
 
       // 记录当前播放进度（仅在同一集数切换时恢复）
       const currentPlayTime = artPlayerRef.current?.currentTime || 0;
-      console.log('换源前当前播放时间:', currentPlayTime);
 
       // 清除前一个历史记录
       if (currentSourceRef.current && currentIdRef.current) {
@@ -749,7 +695,6 @@ function PlayPageClient() {
             currentSourceRef.current,
             currentIdRef.current
           );
-          console.log('已清除前一个播放记录');
         } catch (err) {
           console.error('清除播放记录失败:', err);
         }
@@ -980,8 +925,12 @@ function PlayPageClient() {
     const currentTime = player.currentTime || 0;
     const duration = player.duration || 0;
 
-    // 如果播放时间太短（少于5秒）或者视频时长无效，不保存
-    if (currentTime < 1 || !duration) {
+    if (
+      !Number.isFinite(currentTime) ||
+      currentTime < 1 ||
+      !Number.isFinite(duration) ||
+      duration <= 0
+    ) {
       return;
     }
 
@@ -1013,12 +962,6 @@ function PlayPageClient() {
       });
 
       lastSaveTimeRef.current = Date.now();
-      console.log('播放进度已保存:', {
-        title: videoTitleRef.current,
-        episode: currentEpisodeIndexRef.current + 1,
-        year: detailRef.current?.year,
-        progress: `${Math.floor(currentTime)}/${Math.floor(duration)}`,
-      });
     } catch (err) {
       console.error('保存播放进度失败:', err);
     }
@@ -1046,18 +989,14 @@ function PlayPageClient() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentEpisodeIndex, detail, artPlayerRef.current]);
+  }, []);
 
-  // 清理定时器
   useEffect(() => {
+    playbackMounted.current = true;
     return () => {
-      if (saveIntervalRef.current) {
-        clearInterval(saveIntervalRef.current);
-      }
+      playbackMounted.current = false;
       void saveCurrentPlayProgress();
-      artPlayerRef.current?.video?.hls?.destroy();
-      artPlayerRef.current?.destroy();
-      artPlayerRef.current = null;
+      destroyPlayer();
       downloadMeter.reset();
     };
   }, []);
@@ -1128,14 +1067,7 @@ function PlayPageClient() {
   };
 
   useEffect(() => {
-    if (
-      !Artplayer ||
-      !Hls ||
-      !videoUrl ||
-      loading ||
-      currentEpisodeIndex === null ||
-      !artRef.current
-    ) {
+    if (!videoUrl || loading || !artRef.current) {
       return;
     }
 
@@ -1149,12 +1081,6 @@ function PlayPageClient() {
       setError(`选集索引无效，当前共 ${totalEpisodes} 集`);
       return;
     }
-
-    if (!videoUrl) {
-      setError('视频地址无效');
-      return;
-    }
-    console.log(videoUrl);
 
     // 检测是否为WebKit浏览器
     const isWebkit =
@@ -1180,14 +1106,7 @@ function PlayPageClient() {
     }
 
     // WebKit浏览器或首次创建：销毁之前的播放器实例并创建新的
-    if (artPlayerRef.current) {
-      if (artPlayerRef.current.video && artPlayerRef.current.video.hls) {
-        artPlayerRef.current.video.hls.destroy();
-      }
-      // 销毁播放器实例
-      artPlayerRef.current.destroy();
-      artPlayerRef.current = null;
-    }
+    destroyPlayer();
 
     try {
       // 创建新的播放器实例
@@ -1233,18 +1152,13 @@ function PlayPageClient() {
         // HLS 支持配置
         customType: {
           m3u8: function (video: HTMLVideoElement, url: string) {
-            if (!Hls) {
-              console.error('HLS.js 未加载');
-              return;
-            }
-
-            if (video.hls) {
-              video.hls.destroy();
-            }
+            releaseHls(video);
+            delete video.dataset.nativeHls;
             if (
               !Hls.isSupported() &&
               video.canPlayType('application/vnd.apple.mpegurl')
             ) {
+              video.dataset.nativeHls = 'true';
               video.src = url;
               return;
             }
@@ -1268,14 +1182,12 @@ function PlayPageClient() {
             hls.on(Hls.Events.FRAG_LOADING, (_, data) =>
               downloadMeter.track(data.frag.stats)
             );
-            hls.on(Hls.Events.FRAG_LOADED, (_, data) =>
-              downloadMeter.track(data.frag.stats)
-            );
+            hls.on(Hls.Events.FRAG_LOADED, (_, data) => {
+              downloadMeter.track(data.frag.stats);
+              startup.mark('等待解码与播放');
+            });
             hls.on(Hls.Events.MANIFEST_PARSED, () =>
               startup.mark('下载视频分片')
-            );
-            hls.on(Hls.Events.FRAG_LOADED, () =>
-              startup.mark('等待解码与播放')
             );
             hls.loadSource(url);
             hls.attachMedia(video);
@@ -1285,8 +1197,7 @@ function PlayPageClient() {
 
             const hlsSourceKey = installedSourceKey.current;
             let recoveryAttempted = false;
-            hls.on(Hls.Events.ERROR, function (event: any, data: any) {
-              console.error('HLS Error:', event, data);
+            hls.on(Hls.Events.ERROR, (_, data) => {
               if (data.fatal) {
                 if (!playbackMounted.current || video.hls !== hls) return;
                 if (recoveryAttempted) {
@@ -1297,16 +1208,13 @@ function PlayPageClient() {
                 recoveryAttempted = true;
                 switch (data.type) {
                   case Hls.ErrorTypes.NETWORK_ERROR:
-                    console.log('网络错误，尝试恢复...');
                     hls.startLoad();
                     break;
                   case Hls.ErrorTypes.MEDIA_ERROR:
-                    console.log('媒体错误，尝试恢复...');
                     hls.recoverMediaError();
                     break;
                   default:
-                    console.log('无法恢复的错误');
-                    hls.destroy();
+                    releaseHls(video);
                     reportPlaybackFailure(hlsSourceKey);
                     break;
                 }
@@ -1319,6 +1227,7 @@ function PlayPageClient() {
             '<img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MCIgaGVpZ2h0PSI1MCIgdmlld0JveD0iMCAwIDUwIDUwIj48cGF0aCBkPSJNMjUuMjUxIDYuNDYxYy0xMC4zMTggMC0xOC42ODMgOC4zNjUtMTguNjgzIDE4LjY4M2g0LjA2OGMwLTguMDcgNi41NDUtMTQuNjE1IDE0LjYxNS0xNC42MTVWNi40NjF6IiBmaWxsPSIjMDA5Njg4Ij48YW5pbWF0ZVRyYW5zZm9ybSBhdHRyaWJ1dGVOYW1lPSJ0cmFuc2Zvcm0iIGF0dHJpYnV0ZVR5cGU9IlhNTCIgZHVyPSIxcyIgZnJvbT0iMCAyNSAyNSIgcmVwZWF0Q291bnQ9ImluZGVmaW5pdGUiIHRvPSIzNjAgMjUgMjUiIHR5cGU9InJvdGF0ZSIvPjwvcGF0aD48L3N2Zz4=">',
         },
         settings: [
+          audioChannelSetting(),
           {
             html: '去广告',
             icon: '<text x="50%" y="50%" font-size="20" font-weight="bold" text-anchor="middle" dominant-baseline="middle" fill="#ffffff">AD</text>',
@@ -1329,14 +1238,7 @@ function PlayPageClient() {
                 localStorage.setItem('enable_blockad', String(newVal));
                 if (artPlayerRef.current) {
                   resumeTimeRef.current = artPlayerRef.current.currentTime;
-                  if (
-                    artPlayerRef.current.video &&
-                    artPlayerRef.current.video.hls
-                  ) {
-                    artPlayerRef.current.video.hls.destroy();
-                  }
-                  artPlayerRef.current.destroy();
-                  artPlayerRef.current = null;
+                  destroyPlayer();
                 }
                 setBlockAdEnabled(newVal);
               } catch (_) {
@@ -1437,6 +1339,10 @@ function PlayPageClient() {
           startedSources.current.add(sourceAttemptKey());
       });
       artPlayerRef.current.on('video:playing', () => {
+        if (!playbackMounted.current) return;
+        startedSources.current.add(sourceAttemptKey());
+        setPlaybackError('');
+        setIsVideoLoading(false);
         startup.mark('画面已播放');
         rememberEpisode(
           videoTitleRef.current,
@@ -1491,7 +1397,6 @@ function PlayPageClient() {
               target = Math.max(0, duration - 5);
             }
             artPlayerRef.current.currentTime = target;
-            console.log('成功恢复播放进度到:', resumeTimeRef.current);
           } catch (err) {
             console.warn('恢复播放进度失败:', err);
           }
@@ -1524,11 +1429,18 @@ function PlayPageClient() {
 
       // 监听视频时间更新事件，实现跳过片头片尾
       artPlayerRef.current.on('video:timeupdate', () => {
-        if (!skipConfigRef.current.enable) return;
+        const now = Date.now();
+        const storage = process.env.NEXT_PUBLIC_STORAGE_TYPE;
+        const interval =
+          storage === 'd1' ? 10000 : storage === 'upstash' ? 20000 : 5000;
+        if (now - lastSaveTimeRef.current > interval) {
+          void saveCurrentPlayProgress();
+          lastSaveTimeRef.current = now;
+        }
 
+        if (!skipConfigRef.current.enable) return;
         const currentTime = artPlayerRef.current.currentTime || 0;
         const duration = artPlayerRef.current.duration || 0;
-        const now = Date.now();
 
         // 限制跳过检查频率为1.5秒一次
         if (now - lastSkipCheckRef.current < 1500) return;
@@ -1566,16 +1478,6 @@ function PlayPageClient() {
         }
       });
 
-      artPlayerRef.current.on('video:loadeddata', () => {
-        if (playbackMounted.current)
-          startedSources.current.add(sourceAttemptKey());
-      });
-      artPlayerRef.current.on('video:playing', () => {
-        if (!playbackMounted.current) return;
-        startedSources.current.add(sourceAttemptKey());
-        setPlaybackError('');
-        setIsVideoLoading(false);
-      });
       artPlayerRef.current.on('video:error', () => reportPlaybackFailure());
       artPlayerRef.current.on('error', () => reportPlaybackFailure());
 
@@ -1593,22 +1495,7 @@ function PlayPageClient() {
         }
       });
 
-      artPlayerRef.current.on('video:timeupdate', () => {
-        const now = Date.now();
-        let interval = 5000;
-        if (process.env.NEXT_PUBLIC_STORAGE_TYPE === 'd1') {
-          interval = 10000;
-        }
-        if (process.env.NEXT_PUBLIC_STORAGE_TYPE === 'upstash') {
-          interval = 20000;
-        }
-        if (now - lastSaveTimeRef.current > interval) {
-          saveCurrentPlayProgress();
-          lastSaveTimeRef.current = now;
-        }
-      });
-
-      artPlayerRef.current.on('pause', () => {
+      artPlayerRef.current.on('video:pause', () => {
         saveCurrentPlayProgress();
       });
 
@@ -1622,7 +1509,7 @@ function PlayPageClient() {
       console.error('创建播放器失败:', err);
       setError('播放器初始化失败');
     }
-  }, [Artplayer, Hls, videoUrl, loading, blockAdEnabled, playbackRetry]);
+  }, [videoUrl, loading, blockAdEnabled, playbackRetry]);
 
   if (error === '当前所有源均不可用') {
     return (
@@ -1771,8 +1658,7 @@ function PlayPageClient() {
                         setPlaybackFailure(false);
                         setPlaybackError('');
                         setIsVideoLoading(true);
-                        artPlayerRef.current?.destroy();
-                        artPlayerRef.current = null;
+                        destroyPlayer();
                         setPlaybackRetry((value) => value + 1);
                       }}
                     >

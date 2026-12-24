@@ -4,6 +4,7 @@ import Artplayer from 'artplayer';
 import Hls from 'hls.js';
 import { useEffect, useRef, useState } from 'react';
 
+import { audioChannelSetting } from '@/lib/audio-channel';
 import { LiveChannel } from '@/lib/live';
 import { createLiveLoader } from '@/lib/live-loader';
 import { DownloadMeter } from '@/lib/playback-stats';
@@ -272,6 +273,7 @@ export default function LivePlayer({
         theme: '#22c55e',
         lang: 'zh-cn',
         setting: true,
+        settings: [audioChannelSetting()],
         customType: {
           m3u8(video: HTMLVideoElement, url: string) {
             if (Hls.isSupported()) {
@@ -444,6 +446,7 @@ export default function LivePlayer({
               log(
                 '使用浏览器原生 HLS；该浏览器不公开分片请求的 HTTP 状态，连接阶段以媒体事件为准'
               );
+              video.dataset.nativeHls = 'true';
               video.src = url;
             } else fail('当前浏览器不支持 HLS 播放');
           },

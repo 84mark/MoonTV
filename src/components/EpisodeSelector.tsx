@@ -11,8 +11,7 @@ import React, {
 
 import { measureSourceEpisodes, speedKBps } from '@/lib/source-selection';
 import { SearchResult } from '@/lib/types';
-import { getVideoResolutionFromM3u8 } from '@/lib/utils';
-import type { VideoProbeResult } from '@/lib/video-probe';
+import { getVideoResolutionFromM3u8, VideoProbeResult } from '@/lib/video-probe';
 
 // 定义视频信息类型
 interface VideoInfo {

@@ -33,14 +33,6 @@ type HlsInstance = {
 };
 const mockPlayers: Player[] = [];
 const mockHls: HlsInstance[] = [];
-const mockProbe = jest.fn((...args: unknown[]) => {
-  void args;
-  return { ready: new Promise(() => undefined), cancel: jest.fn() };
-});
-
-jest.mock('@/lib/live-probe', () => ({
-  probeLiveSources: (...args: unknown[]) => mockProbe(...args),
-}));
 jest.mock('artplayer', () => ({
   __esModule: true,
   default: class {
@@ -99,7 +91,6 @@ beforeEach(() => {
   jest.useFakeTimers();
   mockPlayers.length = 0;
   mockHls.length = 0;
-  mockProbe.mockClear();
   global.fetch = jest.fn().mockResolvedValue({
     ok: true,
     status: 200,
@@ -119,6 +110,9 @@ afterEach(() => {
 it('keeps playback running when a refresh rebuilds an equivalent channel object', () => {
   const { rerender } = render(<LivePlayer channel={channel} />);
   const first = mockPlayers[0];
+  expect(first.options).toMatchObject({
+    settings: [expect.objectContaining({ name: 'audio-channel' })],
+  });
   act(() => first.events['video:playing']());
   rerender(<LivePlayer channel={{ ...channel, urls: [...channel.urls] }} />);
   expect(mockPlayers).toHaveLength(1);
@@ -196,7 +190,6 @@ it('retains the user sound settings across a channel switch', () => {
 
 it('plays only the active source, never starts a source probe, and retries it via the independent worker', async () => {
   render(<LivePlayer channel={{ ...channel, id: 'iptv:fixture.cn' }} />);
-  expect(mockProbe).not.toHaveBeenCalled();
   expect(global.fetch).not.toHaveBeenCalled();
   expect(mockPlayers[0].options.url).toBe(channel.urls[0]);
   await act(async () => mockHls[0].events.error('error', { fatal: true }));
@@ -335,7 +328,6 @@ it('cancels pending tickets and ignores late responses after unmount', async () 
 it('never relays custom imports or starts bulk probes', () => {
   render(<LivePlayer channel={{ ...channel, relayRequired: channel.urls }} />);
   expect(mockPlayers[0].options.url).toBe(channel.urls[0]);
-  expect(mockProbe).not.toHaveBeenCalled();
   expect(global.fetch).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: 'Cloudflare 转发' })).toBeNull();
 });
