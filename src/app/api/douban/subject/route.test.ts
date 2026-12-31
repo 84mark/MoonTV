@@ -76,6 +76,22 @@ it('keeps normal detail and gallery loading unchanged', async () => {
   expect(mockRelated).toHaveBeenCalledTimes(1);
 });
 
+it('can render details first and request only the gallery without fetching details again', async () => {
+  await GET(request('&photos=defer'));
+  expect(mockSubject).toHaveBeenCalledTimes(1);
+  expect(mockRelated).not.toHaveBeenCalled();
+  const result = await GET(request('&photos=only&id=123456&kind=movie'));
+  expect(await result.json()).toEqual({ photos: [] });
+  expect(mockSubject).toHaveBeenCalledTimes(1);
+  expect(mockRelated).toHaveBeenCalledWith(
+    '123456',
+    'movie',
+    'photos',
+    expect.any(String)
+  );
+  expect((await GET(request('&photos=only'))).status).toBe(400);
+});
+
 it('accepts a TV suggestion labelled movie by Douban without dropping its poster', async () => {
   mockJson.mockResolvedValue([
     {

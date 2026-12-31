@@ -38,11 +38,12 @@ export interface IptvCatalogOptions {
   onCached?: (catalog: IptvCatalog) => void;
 }
 
-function publicUrl(value: string): string {
+function publicUrl(value: string): URL | undefined {
+  if (!value) return;
   try {
-    return validateLiveRelayUrl(value).href;
+    return validateLiveRelayUrl(value);
   } catch {
-    return '';
+    return undefined;
   }
 }
 function stableHash(value: string): string {
@@ -59,12 +60,14 @@ function cleanHeader(value: string): string {
     : '';
 }
 const countryNames = new Map<string, string>();
+let regionNames: Intl.DisplayNames | undefined;
 function countryName(code: string): string {
   if (!code) return '未标注地区';
   let name = countryNames.get(code);
   if (!name) {
     try {
-      name = new Intl.DisplayNames(['zh-CN'], { type: 'region' }).of(code);
+      regionNames ??= new Intl.DisplayNames(['zh-CN'], { type: 'region' });
+      name = regionNames.of(code);
     } catch {
       /* Old browser fallback. */
     }
@@ -83,6 +86,7 @@ export async function parseIptvCatalog(
   text: string,
   signal?: AbortSignal
 ): Promise<IptvChannel[]> {
+  abortIfNeeded(signal);
   if (
     text.length > MAX_BYTES ||
     !text
@@ -97,9 +101,9 @@ export async function parseIptvCatalog(
   let headers: IptvRequestHeaders = {};
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    if (i % 500 === 0) {
+    if (i && i % 500 === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       abortIfNeeded(signal);
-      if (i) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
     const line = lines[i].trim();
     if (line.startsWith('#EXTINF:')) {
@@ -113,9 +117,9 @@ export async function parseIptvCatalog(
       while ((match = pattern.exec(attrText)))
         attributes[match[1].toLowerCase()] = match[2];
       if (attributes['http-referrer'] || attributes['http-referer'])
-        headers.referer = publicUrl(
-          attributes['http-referrer'] || attributes['http-referer']
-        );
+        headers.referer =
+          publicUrl(attributes['http-referrer'] || attributes['http-referer'])
+            ?.href || '';
       if (attributes['http-user-agent'])
         headers.userAgent = cleanHeader(attributes['http-user-agent']);
       continue;
@@ -124,7 +128,8 @@ export async function parseIptvCatalog(
       line.startsWith('#EXTVLCOPT:http-referrer=') ||
       line.startsWith('#EXTVLCOPT:http-referer=')
     ) {
-      headers.referer = publicUrl(line.slice(line.indexOf('=') + 1));
+      headers.referer =
+        publicUrl(line.slice(line.indexOf('=') + 1))?.href || '';
       continue;
     }
     if (line.startsWith('#EXTVLCOPT:http-user-agent=')) {
@@ -134,17 +139,18 @@ export async function parseIptvCatalog(
     if (!line || line.startsWith('#')) continue;
     const displayName = name;
     name = '';
-    const url = publicUrl(line);
+    const target = publicUrl(line);
     const category = attributes['group-title'] || '未分类';
     const tvgId = attributes['tvg-id'] || '';
     if (
       !displayName ||
-      !url ||
+      !target ||
       isShoppingChannel({ name: `${displayName} ${tvgId}`, category })
     )
       continue;
     // Unlike extension-only filtering, this retains HLS endpoints with query/path dispatchers.
-    if (/\.(?:mpd|mp3|aac|flv|ts)$/i.test(new URL(url).pathname)) continue;
+    if (/\.(?:mpd|mp3|aac|flv|ts)$/i.test(target.pathname)) continue;
+    const url = target.href;
     const country = (
       attributes['tvg-country']?.split(/[;,]/)[0] ||
       tvgId.match(/\.([a-z]{2})(?:@|$)/i)?.[1] ||
@@ -155,9 +161,7 @@ export async function parseIptvCatalog(
       .trim();
     const id = `iptv:${
       tvgId ||
-      `unnamed-${stableHash(
-        `${country}:${normalizedName}:${new URL(url).hostname}`
-      )}`
+      `unnamed-${stableHash(`${country}:${normalizedName}:${target.hostname}`)}`
     }`;
     const previous = channels.get(id);
     if (previous) {
@@ -184,7 +188,7 @@ export async function parseIptvCatalog(
         .map((value) => value.trim())
         .filter(Boolean),
       language: attributes['tvg-language'] || '',
-      logo: publicUrl(attributes['tvg-logo'] || ''),
+      logo: publicUrl(attributes['tvg-logo'])?.href || '',
       urls: [url],
       region: country === 'CN' ? 'domestic' : 'overseas',
       relayRequired:
@@ -198,13 +202,16 @@ export async function parseIptvCatalog(
     });
   }
   abortIfNeeded(signal);
-  return Array.from(channels.values()).map((channel) => ({
-    ...channel,
-    urls: channel.urls.sort(
-      (a, b) => Number(a.startsWith('http:')) - Number(b.startsWith('http:'))
-    ),
-    relayRequired: Array.from(new Set(channel.relayRequired)),
-  }));
+  const result = Array.from(channels.values());
+  for (const channel of result) {
+    if (channel.urls.length > 1)
+      channel.urls.sort(
+        (a, b) => Number(a.startsWith('http:')) - Number(b.startsWith('http:'))
+      );
+    if (channel.relayRequired && channel.relayRequired.length > 1)
+      channel.relayRequired = Array.from(new Set(channel.relayRequired));
+  }
+  return result;
 }
 
 let memory: IptvCatalog | null = null;
@@ -275,8 +282,10 @@ async function saveCached(value: IptvCatalog) {
     db.close();
   }
 }
-async function fetchPlaylist(url: string): Promise<string> {
-  const controller = new AbortController();
+async function fetchPlaylist(
+  url: string,
+  controller = new AbortController()
+): Promise<string> {
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const response = await fetch(url, {
@@ -291,7 +300,8 @@ async function fetchPlaylist(url: string): Promise<string> {
       if (text.length > MAX_BYTES) throw new Error('订阅过大');
       return text;
     }
-    const chunks: Uint8Array[] = [];
+    const decoder = new TextDecoder();
+    let text = '';
     let size = 0;
     let chunk = await reader.read();
     while (!chunk.done) {
@@ -300,16 +310,10 @@ async function fetchPlaylist(url: string): Promise<string> {
         await reader.cancel();
         throw new Error('订阅过大');
       }
-      chunks.push(chunk.value);
+      text += decoder.decode(chunk.value, { stream: true });
       chunk = await reader.read();
     }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return new TextDecoder().decode(bytes);
+    return text + decoder.decode();
   } finally {
     clearTimeout(timeout);
   }
@@ -332,11 +336,25 @@ export async function loadIptvCatalog(
   }
   if (!pending)
     pending = (async () => {
+      // Share parsing for identical responses only during this refresh.
+      let parsed:
+        | { text: string; channels: Promise<IptvChannel[]> }
+        | undefined;
+      const loadChannels = async (
+        url: string,
+        controller?: AbortController
+      ) => {
+        const text = await fetchPlaylist(url, controller);
+        if (parsed?.text === text) return parsed.channels;
+        const channels = parseIptvCatalog(text, controller?.signal);
+        parsed = { text, channels };
+        return channels;
+      };
       // First visit: show the static directory without waiting for a remote timeout.
       // A late snapshot must never overwrite a successfully refreshed subscription.
+      const snapshotController = new AbortController();
       const snapshot = !memory
-        ? fetchPlaylist(IPTV_SNAPSHOT_URL)
-            .then((text) => parseIptvCatalog(text))
+        ? loadChannels(IPTV_SNAPSHOT_URL, snapshotController)
             .then((channels) => {
               if (!channels.length || memory) return;
               memory = {
@@ -352,10 +370,9 @@ export async function loadIptvCatalog(
             .catch(() => undefined)
         : Promise.resolve();
       try {
-        const channels = await parseIptvCatalog(
-          await fetchPlaylist(IPTV_SUBSCRIPTION_URL)
-        );
+        const channels = await loadChannels(IPTV_SUBSCRIPTION_URL);
         if (!channels.length) throw new Error('订阅没有可用频道');
+        snapshotController.abort();
         memory = {
           channels,
           updatedAt: Date.now(),

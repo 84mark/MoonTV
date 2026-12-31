@@ -25,7 +25,6 @@ import {
 
 import { IptvChannel, loadIptvCatalog } from '@/lib/iptv-catalog';
 import {
-  isShoppingChannel,
   LIVE_STORAGE_KEY,
   LiveChannel,
   liveChannelRegion,
@@ -44,6 +43,7 @@ const initialPreferences: LivePreferences = {
   recent: [],
   customM3u: '',
 };
+const countryOrder = new Intl.Collator('zh-CN');
 function LivePageClient() {
   const [builtin, setBuiltin] = useState<LiveChannel[]>([]);
   const [preferences, setPreferences] = useState(initialPreferences);
@@ -131,81 +131,80 @@ function LivePageClient() {
   }, [preferences, ready]);
   const channels = useMemo(
     () =>
-      mergeLiveChannels([
-        ...builtin,
-        ...parseLiveM3u(preferences.customM3u),
-      ]).filter((channel) => !isShoppingChannel(channel)),
+      mergeLiveChannels([...builtin, ...parseLiveM3u(preferences.customM3u)]),
     [builtin, preferences.customM3u]
   );
   const selected = selectedId ? selectedChannel : null;
   const categories = ['全部地区', '国内频道', '海外频道'];
-  const countryOptions = useMemo(() => {
-    const values = new Map<string, string>();
+  const { countryOptions, genreOptions } = useMemo(() => {
+    const countries = new Map<string, string>();
+    const genres = new Set<string>();
     for (const channel of channels) {
       const item = channel as Partial<IptvChannel>;
       if (item.country)
-        values.set(item.country, item.countryName || item.country);
+        countries.set(item.country, item.countryName || item.country);
+      for (const value of item.categories || [channel.category])
+        if (value) genres.add(value);
     }
-    return Array.from(values).sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'));
+    return {
+      countryOptions: Array.from(countries).sort((a, b) =>
+        countryOrder.compare(a[1], b[1])
+      ),
+      genreOptions: Array.from(genres).sort(),
+    };
   }, [channels]);
-  const genreOptions = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          channels
-            .flatMap(
-              (channel) =>
-                (channel as Partial<IptvChannel>).categories || [
-                  channel.category,
-                ]
-            )
-            .filter(Boolean)
-        )
-      ).sort(),
-    [channels]
-  );
+  const text = query.trim().toLowerCase();
+  const searching = !!text;
+  // Only allocate the search index when needed, then reuse it across keystrokes.
+  const searchTerms = useMemo(() => {
+    if (!searching) return null;
+    return channels.map((channel) => {
+      const item = channel as Partial<IptvChannel>;
+      return `${channel.name} ${channel.id} ${channel.category} ${
+        channel.language || ''
+      } ${item.countryName || ''} ${(item.languages || []).join(
+        ' '
+      )}`.toLowerCase();
+    });
+  }, [channels, searching]);
+  const favoriteIds = library === '收藏' ? preferences.favorites : null;
+  const recentIds = library === '最近观看' ? preferences.recent : null;
   const filtered = useMemo(() => {
-    const favorites = new Set(preferences.favorites);
-    const recent = new Map(preferences.recent.map((id, index) => [id, index]));
-    const text = query.trim().toLowerCase();
-    return channels
-      .filter((channel) => {
-        const item = channel as Partial<IptvChannel>;
-        const inRegion =
-          category === '全部地区' ||
-          liveChannelRegion(channel) ===
-            (category === '海外频道' ? 'overseas' : 'domestic');
-        const inLibrary =
-          library === '全部频道' ||
-          (library === '收藏'
-            ? favorites.has(channel.id)
-            : recent.has(channel.id));
-        return (
-          inRegion &&
-          inLibrary &&
-          (!country || item.country === country) &&
-          (!genre || (item.categories || [channel.category]).includes(genre)) &&
-          `${channel.name} ${channel.id} ${channel.category} ${
-            channel.language || ''
-          } ${item.countryName || ''} ${(item.languages || []).join(' ')}`
-            .toLowerCase()
-            .includes(text)
-        );
-      })
-      .sort((a, b) =>
-        library === '最近观看'
-          ? (recent.get(a.id) || 0) - (recent.get(b.id) || 0)
-          : 0
+    if (
+      category === '全部地区' &&
+      !country &&
+      !genre &&
+      !favoriteIds &&
+      !recentIds &&
+      !searchTerms
+    )
+      return channels;
+    const favorites = favoriteIds && new Set(favoriteIds);
+    const recent = recentIds && new Map(recentIds.map((id, i) => [id, i]));
+    const region = category === '海外频道' ? 'overseas' : 'domestic';
+    const matches = channels.filter((channel, index) => {
+      const item = channel as Partial<IptvChannel>;
+      return (
+        (category === '全部地区' || liveChannelRegion(channel) === region) &&
+        (!favorites || favorites.has(channel.id)) &&
+        (!recent || recent.has(channel.id)) &&
+        (!country || item.country === country) &&
+        (!genre || (item.categories || [channel.category]).includes(genre)) &&
+        (!searchTerms || searchTerms[index].includes(text))
       );
+    });
+    if (recent)
+      matches.sort((a, b) => (recent.get(a.id) || 0) - (recent.get(b.id) || 0));
+    return matches;
   }, [
     channels,
     category,
     country,
     genre,
-    library,
-    preferences.favorites,
-    preferences.recent,
-    query,
+    favoriteIds,
+    recentIds,
+    searchTerms,
+    text,
   ]);
   const choose = (id: string) => {
     const channel = channels.find((item) => item.id === id);

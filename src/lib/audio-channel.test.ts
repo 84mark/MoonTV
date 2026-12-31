@@ -1,5 +1,6 @@
-import { audioChannelSetting } from './audio-channel';
 import type Artplayer from 'artplayer';
+
+import { audioChannelSetting } from './audio-channel';
 
 const originalContext = window.AudioContext;
 afterEach(() => {

@@ -4,6 +4,7 @@ import {
   IPTV_CACHE_TTL,
   IPTV_SNAPSHOT_URL,
   IPTV_SUBSCRIPTION_URL,
+  IptvCatalog,
   parseIptvCatalog,
 } from './iptv-catalog';
 
@@ -164,8 +165,8 @@ it('shows the first-visit static snapshot while the subscription is still pendin
         ? Promise.resolve({ ok: true, text: async () => playlist })
         : remote
     );
-  let snapshotShown: (value: unknown) => void = () => undefined;
-  const shown = new Promise((resolve) => {
+  let snapshotShown: (value: IptvCatalog) => void = () => undefined;
+  const shown = new Promise<IptvCatalog>((resolve) => {
     snapshotShown = resolve;
   });
   const result = loadIptvCatalog({ onCached: snapshotShown });
@@ -178,4 +179,53 @@ it('shows the first-visit static snapshot while the subscription is still pendin
     source: 'subscription',
     stale: false,
   });
+  expect((await result).channels).toBe((await shown).channels);
+});
+
+it('stops downloading a late snapshot only after a valid subscription wins', async () => {
+  jest.resetModules();
+  const { loadIptvCatalog } =
+    require('./iptv-catalog') as typeof import('./iptv-catalog');
+  const cancelled = jest.fn();
+  global.fetch = jest.fn().mockImplementation((url, { signal }) => {
+    if (url === IPTV_SUBSCRIPTION_URL)
+      return Promise.resolve({ ok: true, text: async () => playlist });
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        cancelled();
+        reject(new Error('cancelled'));
+      });
+    });
+  });
+  const onCached = jest.fn();
+  const result = await loadIptvCatalog({ onCached });
+  expect(result.source).toBe('subscription');
+  expect(cancelled).toHaveBeenCalledTimes(1);
+  expect(onCached).not.toHaveBeenCalled();
+});
+
+it('decodes a split UTF-8 channel name and keeps the snapshot if the subscription has no usable channels', async () => {
+  jest.resetModules();
+  const { loadIptvCatalog } =
+    require('./iptv-catalog') as typeof import('./iptv-catalog');
+  const prefix = '#EXTM3U\n#EXTINF:-1 tvg-id="CCTV1.cn",';
+  const bytes = new TextEncoder().encode(
+    prefix + '中国台\nhttps://cdn.testmedia.com/a.m3u8'
+  );
+  const split = prefix.length + 1;
+  const read = jest
+    .fn()
+    .mockResolvedValueOnce({ done: false, value: bytes.slice(0, split) })
+    .mockResolvedValueOnce({ done: false, value: bytes.slice(split) })
+    .mockResolvedValueOnce({ done: true });
+  global.fetch = jest
+    .fn()
+    .mockImplementation(async (url) =>
+      url === IPTV_SNAPSHOT_URL
+        ? { ok: true, body: { getReader: () => ({ read }) } }
+        : { ok: true, text: async () => '#EXTM3U\n' }
+    );
+  const result = await loadIptvCatalog();
+  expect(result.source).toBe('snapshot');
+  expect(result.channels[0].name).toBe('中国台');
 });

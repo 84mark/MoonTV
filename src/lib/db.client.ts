@@ -350,53 +350,18 @@ class HybridCacheManager {
 // 获取缓存管理器实例
 const cacheManager = HybridCacheManager.getInstance();
 
-// ---- 错误处理辅助函数 ----
-/**
- * 数据库操作失败时的通用错误处理
- * 立即从数据库刷新对应类型的缓存以保持数据一致性
- */
-async function handleDatabaseOperationFailure(
-  dataType: 'playRecords' | 'favorites' | 'searchHistory',
-  error: any
-): Promise<void> {
-  console.error(`数据库操作失败 (${dataType}):`, error);
-  triggerGlobalError(`数据库操作失败`);
-
+async function handleSearchHistoryFailure(error: unknown) {
+  console.error('数据库操作失败 (searchHistory):', error);
+  triggerGlobalError('数据库操作失败');
   try {
-    let freshData: any;
-    let eventName: string;
-
-    switch (dataType) {
-      case 'playRecords':
-        freshData = await fetchFromApi<Record<string, PlayRecord>>(
-          `/api/playrecords`
-        );
-        cacheManager.cachePlayRecords(freshData);
-        eventName = 'playRecordsUpdated';
-        break;
-      case 'favorites':
-        freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        eventName = 'favoritesUpdated';
-        break;
-      case 'searchHistory':
-        freshData = await fetchFromApi<string[]>(`/api/searchhistory`);
-        cacheManager.cacheSearchHistory(freshData);
-        eventName = 'searchHistoryUpdated';
-        break;
-    }
-
-    // 触发更新事件通知组件
+    const freshData = await fetchFromApi<string[]>('/api/searchhistory');
+    cacheManager.cacheSearchHistory(freshData);
     window.dispatchEvent(
-      new CustomEvent(eventName, {
-        detail: freshData,
-      })
+      new CustomEvent('searchHistoryUpdated', { detail: freshData })
     );
   } catch (refreshErr) {
-    console.error(`刷新${dataType}缓存失败:`, refreshErr);
-    triggerGlobalError(`刷新${dataType}缓存失败`);
+    console.error('刷新搜索历史缓存失败:', refreshErr);
+    triggerGlobalError('刷新搜索历史缓存失败');
   }
 }
 
@@ -440,6 +405,168 @@ export function generateStorageKey(source: string, id: string): string {
   return `${source}+${id}`;
 }
 
+// Share one read per account and collection across cards. A brief reuse window
+// covers cards mounted in successive renders, without extending the disk TTL.
+const REFRESH_WINDOW_MS = 2000;
+function createRemoteCollection<T>(
+  path: string,
+  field: 'favorite' | 'record',
+  eventName: CacheUpdateEvent,
+  label: string,
+  readCache: () => Record<string, T> | null,
+  writeCache: (data: Record<string, T>) => void
+) {
+  type Collection = Record<string, T>;
+  interface State {
+    user?: string;
+    data: Collection | null;
+    expires: number;
+    refresh?: Promise<Collection>;
+    writing?: Promise<void>;
+    needsRefresh?: boolean;
+  }
+  let active: State | undefined;
+  const username = () => getAuthInfoFromBrowserCookie()?.username;
+  const isCurrent = (state: State) =>
+    state === active && state.user === username();
+  function getState(): State {
+    const user = username();
+    if (!active || user !== active.user) {
+      active = { user, data: readCache(), expires: 0 };
+    } else if (
+      !active.refresh &&
+      !active.writing &&
+      Date.now() >= active.expires
+    ) {
+      active.data = readCache();
+    }
+    return active;
+  }
+
+  function publish(state: State, data: Collection, notify: boolean) {
+    state.data = data;
+    writeCache(data);
+    if (notify)
+      window.dispatchEvent(new CustomEvent(eventName, { detail: data }));
+  }
+
+  function refresh(state: State): Promise<Collection> {
+    if (state.refresh) return state.refresh;
+    const request: Promise<Collection> = fetchWithAuth(path, {
+      cache: 'no-store',
+    })
+      .then((res) => res.json() as Promise<Collection>)
+      .then((fresh) => {
+        if (!isCurrent(state)) return {};
+        // An optimistic write invalidates any older response.
+        if (state.refresh !== request) return state.data ?? {};
+        state.expires = Date.now() + REFRESH_WINDOW_MS;
+        if (!state.data || JSON.stringify(state.data) !== JSON.stringify(fresh))
+          publish(state, fresh, !!state.data);
+        return fresh;
+      })
+      .catch((error) => {
+        if (!isCurrent(state)) return {};
+        if (state.refresh === request) {
+          console.warn(`同步${label}失败:`, error);
+          triggerGlobalError(`同步${label}失败`);
+        }
+        return state.data ?? {};
+      })
+      .finally(() => {
+        if (state.refresh === request) state.refresh = undefined;
+      });
+    state.refresh = request;
+    return request;
+  }
+
+  async function read(): Promise<Collection> {
+    const state = getState();
+    if (!state.writing && Date.now() >= state.expires) {
+      const request = refresh(state);
+      return state.data ?? request;
+    }
+    return state.data ?? {};
+  }
+
+  // Preserve invocation order on the server even when a user toggles quickly.
+  // A missing key clears the collection. A missing value removes a single key.
+  async function write(key?: string, value?: T) {
+    const state = getState();
+    const previous = state.data;
+    const data: Collection = key ? { ...previous } : {};
+    if (key) {
+      if (value === undefined) delete data[key];
+      else data[key] = value;
+    }
+    // A write can interrupt the first load before we know the other entries.
+    if (key && !previous && state.refresh) state.needsRefresh = true;
+    state.refresh = undefined;
+    const preceding = state.writing;
+    const commit = async () => {
+      if (preceding) await preceding.catch(() => undefined);
+      if (!isCurrent(state)) throw new Error('当前用户已变更');
+      if (value === undefined) {
+        const url = key ? `${path}?key=${encodeURIComponent(key)}` : path;
+        await fetchWithAuth(url, { method: 'DELETE' });
+      } else {
+        await fetchWithAuth(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key, [field]: value }),
+        });
+      }
+    };
+    const writing = commit();
+    state.writing = writing;
+    publish(state, data, true);
+    try {
+      await writing;
+    } catch (error) {
+      if (isCurrent(state)) {
+        state.needsRefresh = true;
+        if (state.writing === writing) publish(state, previous ?? {}, true);
+        triggerGlobalError(`更新${label}失败`);
+      }
+      throw error;
+    } finally {
+      if (isCurrent(state) && state.writing === writing) {
+        state.writing = undefined;
+        state.expires = previous || !key ? Date.now() + REFRESH_WINDOW_MS : 0;
+        if (state.needsRefresh) {
+          state.needsRefresh = false;
+          await refresh(state);
+        }
+      }
+    }
+  }
+
+  return {
+    read,
+    write,
+    reset: () => {
+      active = undefined;
+    },
+  };
+}
+
+const remoteFavorites = createRemoteCollection<Favorite>(
+  '/api/favorites',
+  'favorite',
+  'favoritesUpdated',
+  '收藏',
+  () => cacheManager.getCachedFavorites(),
+  (data) => cacheManager.cacheFavorites(data)
+);
+const remotePlayRecords = createRemoteCollection<PlayRecord>(
+  '/api/playrecords',
+  'record',
+  'playRecordsUpdated',
+  '播放记录',
+  () => cacheManager.getCachedPlayRecords(),
+  (data) => cacheManager.cachePlayRecords(data)
+);
+
 // ---- API ----
 /**
  * 读取全部播放记录。
@@ -452,49 +579,12 @@ export async function getAllPlayRecords(): Promise<Record<string, PlayRecord>> {
     return {};
   }
 
-  // 数据库存储模式：使用混合缓存策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 优先从缓存获取数据
-    const cachedData = cacheManager.getCachedPlayRecords();
+  if (STORAGE_TYPE !== 'localstorage') return remotePlayRecords.read();
 
-    if (cachedData) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, PlayRecord>>(`/api/playrecords`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedData) !== JSON.stringify(freshData)) {
-            cacheManager.cachePlayRecords(freshData);
-            // 触发数据更新事件，供组件监听
-            window.dispatchEvent(
-              new CustomEvent('playRecordsUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步播放记录失败:', err);
-          triggerGlobalError('后台同步播放记录失败');
-        });
+  return readLocalPlayRecords();
+}
 
-      return cachedData;
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, PlayRecord>>(
-          `/api/playrecords`
-        );
-        cacheManager.cachePlayRecords(freshData);
-        return freshData;
-      } catch (err) {
-        console.error('获取播放记录失败:', err);
-        triggerGlobalError('获取播放记录失败');
-        return {};
-      }
-    }
-  }
-
-  // localstorage 模式
+function readLocalPlayRecords(): Record<string, PlayRecord> {
   try {
     const raw = localStorage.getItem(PLAY_RECORDS_KEY);
     if (!raw) return {};
@@ -526,36 +616,8 @@ export async function savePlayRecord(
 ): Promise<void> {
   const key = generateStorageKey(source, id);
 
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
-    cachedRecords[key] = record;
-    cacheManager.cachePlayRecords(cachedRecords);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: cachedRecords,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth('/api/playrecords', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ key, record }),
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('playRecords', err);
-      triggerGlobalError('保存播放记录失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage')
+    return remotePlayRecords.write(key, record);
 
   // localstorage 模式
   if (typeof window === 'undefined') {
@@ -593,32 +655,7 @@ export async function deletePlayRecord(
 ): Promise<void> {
   const key = generateStorageKey(source, id);
 
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
-    delete cachedRecords[key];
-    cacheManager.cachePlayRecords(cachedRecords);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: cachedRecords,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/playrecords?key=${encodeURIComponent(key)}`, {
-        method: 'DELETE',
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('playRecords', err);
-      triggerGlobalError('删除播放记录失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage') return remotePlayRecords.write(key);
 
   // localstorage 模式
   if (typeof window === 'undefined') {
@@ -627,7 +664,7 @@ export async function deletePlayRecord(
   }
 
   try {
-    const allRecords = await getAllPlayRecords();
+    const allRecords = readLocalPlayRecords();
     delete allRecords[key];
     localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(allRecords));
     window.dispatchEvent(
@@ -744,7 +781,7 @@ export async function addSearchHistory(keyword: string): Promise<void> {
         body: JSON.stringify({ keyword: trimmed }),
       });
     } catch (err) {
-      await handleDatabaseOperationFailure('searchHistory', err);
+      await handleSearchHistoryFailure(err);
     }
     return;
   }
@@ -794,7 +831,7 @@ export async function clearSearchHistory(): Promise<void> {
         method: 'DELETE',
       });
     } catch (err) {
-      await handleDatabaseOperationFailure('searchHistory', err);
+      await handleSearchHistoryFailure(err);
     }
     return;
   }
@@ -840,7 +877,7 @@ export async function deleteSearchHistory(keyword: string): Promise<void> {
         }
       );
     } catch (err) {
-      await handleDatabaseOperationFailure('searchHistory', err);
+      await handleSearchHistoryFailure(err);
     }
     return;
   }
@@ -875,53 +912,20 @@ export async function getAllFavorites(): Promise<Record<string, Favorite>> {
     return {};
   }
 
-  // 数据库存储模式：使用混合缓存策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 优先从缓存获取数据
-    const cachedData = cacheManager.getCachedFavorites();
+  if (STORAGE_TYPE !== 'localstorage') return remoteFavorites.read();
 
-    if (cachedData) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedData) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-          triggerGlobalError('后台同步收藏失败');
-        });
+  return readLocalFavorites();
+}
 
-      return cachedData;
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return freshData;
-      } catch (err) {
-        console.error('获取收藏失败:', err);
-        triggerGlobalError('获取收藏失败');
-        return {};
-      }
-    }
-  }
-
-  // localStorage 模式
+// A row of cards usually reads the same serialized list in a single render.
+let localFavorites: { raw: string; data: Record<string, Favorite> } | undefined;
+function readLocalFavorites(): Record<string, Favorite> {
   try {
     const raw = localStorage.getItem(FAVORITES_KEY);
     if (!raw) return {};
-    return JSON.parse(raw) as Record<string, Favorite>;
+    if (localFavorites?.raw !== raw)
+      localFavorites = { raw, data: JSON.parse(raw) };
+    return localFavorites.data;
   } catch (err) {
     console.error('读取收藏失败:', err);
     triggerGlobalError('读取收藏失败');
@@ -940,36 +944,8 @@ export async function saveFavorite(
 ): Promise<void> {
   const key = generateStorageKey(source, id);
 
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    cachedFavorites[key] = favorite;
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth('/api/favorites', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ key, favorite }),
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('保存收藏失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage')
+    return remoteFavorites.write(key, favorite);
 
   // localStorage 模式
   if (typeof window === 'undefined') {
@@ -978,8 +954,7 @@ export async function saveFavorite(
   }
 
   try {
-    const allFavorites = await getAllFavorites();
-    allFavorites[key] = favorite;
+    const allFavorites = { ...readLocalFavorites(), [key]: favorite };
     localStorage.setItem(FAVORITES_KEY, JSON.stringify(allFavorites));
     window.dispatchEvent(
       new CustomEvent('favoritesUpdated', {
@@ -1003,32 +978,7 @@ export async function deleteFavorite(
 ): Promise<void> {
   const key = generateStorageKey(source, id);
 
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    delete cachedFavorites[key];
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/favorites?key=${encodeURIComponent(key)}`, {
-        method: 'DELETE',
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('删除收藏失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage') return remoteFavorites.write(key);
 
   // localStorage 模式
   if (typeof window === 'undefined') {
@@ -1037,7 +987,7 @@ export async function deleteFavorite(
   }
 
   try {
-    const allFavorites = await getAllFavorites();
+    const allFavorites = { ...readLocalFavorites() };
     delete allFavorites[key];
     localStorage.setItem(FAVORITES_KEY, JSON.stringify(allFavorites));
     window.dispatchEvent(
@@ -1062,48 +1012,6 @@ export async function isFavorited(
 ): Promise<boolean> {
   const key = generateStorageKey(source, id);
 
-  // 数据库存储模式：使用混合缓存策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    const cachedFavorites = cacheManager.getCachedFavorites();
-
-    if (cachedFavorites) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedFavorites) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-          triggerGlobalError('后台同步收藏失败');
-        });
-
-      return !!cachedFavorites[key];
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return !!freshData[key];
-      } catch (err) {
-        console.error('检查收藏状态失败:', err);
-        triggerGlobalError('检查收藏状态失败');
-        return false;
-      }
-    }
-  }
-
-  // localStorage 模式
   const allFavorites = await getAllFavorites();
   return !!allFavorites[key];
 }
@@ -1113,31 +1021,7 @@ export async function isFavorited(
  * 数据库存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
  */
 export async function clearAllPlayRecords(): Promise<void> {
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    cacheManager.cachePlayRecords({});
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: {},
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/playrecords`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('playRecords', err);
-      triggerGlobalError('清空播放记录失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage') return remotePlayRecords.write();
 
   // localStorage 模式
   if (typeof window === 'undefined') return;
@@ -1154,31 +1038,7 @@ export async function clearAllPlayRecords(): Promise<void> {
  * 数据库存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
  */
 export async function clearAllFavorites(): Promise<void> {
-  // 数据库存储模式：乐观更新策略（包括 redis、d1、upstash）
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    cacheManager.cacheFavorites({});
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: {},
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      await fetchWithAuth(`/api/favorites`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      triggerGlobalError('清空收藏失败');
-      throw err;
-    }
-    return;
-  }
+  if (STORAGE_TYPE !== 'localstorage') return remoteFavorites.write();
 
   // localStorage 模式
   if (typeof window === 'undefined') return;
@@ -1198,6 +1058,8 @@ export async function clearAllFavorites(): Promise<void> {
  */
 export function clearUserCache(): void {
   if (STORAGE_TYPE !== 'localstorage') {
+    remoteFavorites.reset();
+    remotePlayRecords.reset();
     cacheManager.clearUserCache();
   }
 }

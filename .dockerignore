@@ -1,2 +1,9 @@
 .env
 .env*.local
+node_modules
+.next
+.swc
+public/sw.js
+public/workbox-*.js
+fish
+fish-3d

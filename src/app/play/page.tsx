@@ -29,7 +29,11 @@ import {
 } from '@/lib/episode-progress';
 import { kidsLanguage, kidsPlaybackMatches } from '@/lib/kids-resources';
 import { findPlayRecord } from '@/lib/play-records';
-import { getPreparedPlayback } from '@/lib/playback-preload';
+import {
+  getPreparedPlayback,
+  loadPlaybackDetail,
+  searchPlaybackSources,
+} from '@/lib/playback-preload';
 import { DownloadMeter } from '@/lib/playback-stats';
 import { firstMeasuredSource } from '@/lib/source-selection';
 import { SearchResult } from '@/lib/types';
@@ -483,6 +487,11 @@ function PlayPageClient() {
   useEffect(() => {
     const controller = new AbortController();
     const active = () => !controller.signal.aborted;
+    const prepared = getPreparedPlayback(searchParams.get('preload'), {
+      params: searchParams,
+      signal: controller.signal,
+    });
+    const pending = prepared?.snapshot.status === 'searching' ? prepared : null;
     const validSource = (source: SearchResult) =>
       source &&
       typeof source.title === 'string' &&
@@ -490,49 +499,25 @@ function PlayPageClient() {
       source.episodes.length > 0 &&
       kidsPlaybackMatches(searchParams, source);
     const fetchSourceDetail = async (): Promise<SearchResult[]> => {
-      try {
-        const response = await fetch(
-          `/api/detail?${new URLSearchParams({
-            source: currentSource,
-            id: currentId,
-          })}`,
-          { cache: 'no-store', signal: controller.signal }
-        );
-        if (!response.ok) return [];
-        const source = await response.json();
-        return validSource(source) ? [source] : [];
-      } catch {
-        return [];
-      }
+      const source = pending
+        ? await Promise.race([
+            pending.detail,
+            pending.search.then(
+              (results) =>
+                results?.find(
+                  (item) =>
+                    item.source === currentSource && item.id === currentId
+                ) || pending.detail
+            ),
+          ])
+        : await loadPlaybackDetail(searchParams, controller.signal);
+      return source && validSource(source) ? [source] : [];
     };
     const fetchSourcesData = async (): Promise<SearchResult[]> => {
-      try {
-        const response = await fetch(
-          `/api/search?q=${encodeURIComponent(
-            (searchTitle || videoTitle).trim()
-          )}`,
-          { cache: 'no-store', signal: controller.signal }
-        );
-        if (!response.ok) throw new Error('搜索失败');
-        const data = await response.json();
-        if (!Array.isArray(data.results)) throw new Error('搜索结果无效');
-        return data.results.filter(
-          (source: SearchResult) =>
-            validSource(source) &&
-            (searchParams.has('kids_id') ||
-              source.title.replaceAll(' ', '').toLowerCase() ===
-                videoTitle.replaceAll(' ', '').toLowerCase()) &&
-            (!videoYear || source.year === videoYear) &&
-            (!searchType ||
-              (searchType === 'movie'
-                ? source.episodes.length === 1
-                : source.episodes.length > 1))
-        );
-      } catch (err) {
-        if (active())
-          setSourceSearchError(err instanceof Error ? err.message : '搜索失败');
-        return [];
-      }
+      const results = await (pending?.search ??
+        searchPlaybackSources(searchParams, controller.signal));
+      if (!results && active()) setSourceSearchError('搜索失败');
+      return results?.filter(validSource) || [];
     };
     const initAll = async () => {
       if (!currentSource && !currentId && !videoTitle && !searchTitle) {
@@ -545,11 +530,11 @@ function PlayPageClient() {
       const historyRequest = getAllPlayRecords().catch(
         (): Awaited<ReturnType<typeof getAllPlayRecords>> => ({})
       );
-      const prepared = getPreparedPlayback(searchParams.get('preload'));
       let sourcesInfo = prepared?.snapshot.sources.filter(validSource) || [];
       let discoverAfterStart = false;
       if (!sourcesInfo.length && currentSource && currentId) {
         sourcesInfo = await fetchSourceDetail();
+        if (!active()) return;
         discoverAfterStart = sourcesInfo.length > 0;
       }
       if (!sourcesInfo.length) sourcesInfo = await fetchSourcesData();

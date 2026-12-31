@@ -15,6 +15,7 @@ export interface LiveChannel {
   verification?: { method: string; checkedAt: string };
 }
 export const LIVE_REGIONS = ['cn', 'hk', 'mo', 'tw'] as const;
+const channelOrder = new Intl.Collator('zh-CN', { numeric: true });
 const names: Record<string, string> = {
   AnhuiTV: '安徽卫视',
   BeijingSatelliteTV: '北京卫视',
@@ -72,7 +73,7 @@ export function mergeLiveChannels(channels: LiveChannel[]): LiveChannel[] {
     });
   }
   return Array.from(merged.values()).sort((a, b) =>
-    a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
+    channelOrder.compare(a.name, b.name)
   );
 }
 export function parseLiveM3u(text: string, region = 'custom'): LiveChannel[] {

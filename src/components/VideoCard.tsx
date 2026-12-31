@@ -14,7 +14,7 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { getBuiltinImageProxyUrl, getDoubanImageUrl } from '@/lib/image-proxy';
-import { SearchResult } from '@/lib/types';
+import type { SearchSummary } from '@/lib/types';
 import { processImageUrl } from '@/lib/utils';
 
 import { ImagePlaceholder } from '@/components/ImagePlaceholder';
@@ -28,6 +28,7 @@ interface VideoCardProps {
   fallbackPoster?: string;
   episodes?: number;
   source_name?: string;
+  typeName?: string;
   progress?: number;
   year?: string;
   from: 'playrecord' | 'favorite' | 'search' | 'douban';
@@ -35,7 +36,7 @@ interface VideoCardProps {
   douban_id?: string;
   onDelete?: () => void;
   rate?: string;
-  items?: SearchResult[];
+  items?: SearchSummary[];
   type?: string;
   doubanType?: 'movie' | 'tv';
   kidsId?: string;
@@ -51,6 +52,7 @@ export default function VideoCard({
   episodes,
   source,
   source_name,
+  typeName,
   progress = 0,
   year,
   from,
@@ -79,7 +81,7 @@ export default function VideoCard({
       if (item.douban_id && item.douban_id !== 0) {
         countMap.set(item.douban_id, (countMap.get(item.douban_id) || 0) + 1);
       }
-      const len = item.episodes?.length || 0;
+      const len = item.episodeCount;
       if (len > 0) {
         episodeCountMap.set(len, (episodeCountMap.get(len) || 0) + 1);
       }
@@ -129,27 +131,29 @@ export default function VideoCard({
   const actualSource = aggregateData?.first.source ?? source;
   const actualId = aggregateData?.first.id ?? id;
   const actualDoubanId = String(
-    aggregateData?.mostFrequentDoubanId ?? douban_id
+    aggregateData?.mostFrequentDoubanId ?? douban_id ?? ''
   );
   const actualEpisodes = aggregateData?.mostFrequentEpisodes ?? episodes;
   const actualYear = aggregateData?.first.year ?? year;
   const actualQuery = query || '';
   const actualSearchType = isAggregate
-    ? aggregateData?.first.episodes?.length === 1
+    ? aggregateData?.first.episodeCount === 1
       ? 'movie'
       : 'tv'
     : type;
 
   // 获取收藏状态
   useEffect(() => {
-    if (from === 'douban' || !actualSource || !actualId) return;
+    if (from === 'douban' || isAggregate || !actualSource || !actualId) return;
+    let active = true;
 
     const fetchFavoriteStatus = async () => {
       try {
         const fav = await isFavorited(actualSource, actualId);
-        setFavorited(fav);
+        if (active) setFavorited(fav);
       } catch (err) {
-        throw new Error('检查收藏状态失败');
+        // A failed refresh should not break the search grid.
+        if (active) setFavorited(false);
       }
     };
 
@@ -166,8 +170,11 @@ export default function VideoCard({
       }
     );
 
-    return unsubscribe;
-  }, [from, actualSource, actualId]);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [from, isAggregate, actualSource, actualId]);
 
   const handleToggleFavorite = useCallback(
     async (e: React.MouseEvent) => {
@@ -379,15 +386,21 @@ export default function VideoCard({
               />
             )}
             {config.showHeart && (
-              <Heart
+              <button
+                type='button'
+                aria-label={favorited ? '取消收藏' : '收藏'}
+                aria-pressed={favorited}
                 onClick={handleToggleFavorite}
-                size={20}
-                className={`transition-all duration-300 ease-out ${
-                  favorited
-                    ? 'fill-red-600 stroke-red-600'
-                    : 'fill-transparent stroke-white hover:stroke-red-400'
-                } hover:scale-[1.1]`}
-              />
+              >
+                <Heart
+                  size={20}
+                  className={`transition-all duration-300 ease-out ${
+                    favorited
+                      ? 'fill-red-600 stroke-red-600'
+                      : 'fill-transparent stroke-white hover:stroke-red-400'
+                  } hover:scale-[1.1]`}
+                />
+              </button>
             )}
           </div>
         )}
@@ -399,7 +412,7 @@ export default function VideoCard({
           </div>
         )}
 
-        {actualEpisodes && actualEpisodes > 1 && (
+        {actualEpisodes !== undefined && actualEpisodes > 1 && (
           <div className='absolute top-2 right-2 bg-blue-500 text-white text-xs font-semibold px-2 py-1 rounded-md shadow-md transition-all duration-300 ease-out group-hover:scale-110'>
             {currentEpisode
               ? `${currentEpisode}/${actualEpisodes}`
@@ -408,7 +421,7 @@ export default function VideoCard({
         )}
 
         {/* 豆瓣链接 */}
-        {config.showDoubanLink && actualDoubanId && (
+        {config.showDoubanLink && /^\d{5,12}$/.test(actualDoubanId) && (
           <a
             href={`https://movie.douban.com/subject/${actualDoubanId}`}
             target='_blank'
@@ -449,6 +462,7 @@ export default function VideoCard({
           <span className='block text-xs text-gray-500 dark:text-gray-400 mt-1'>
             <span className='inline-block border rounded px-2 py-0.5 border-gray-500/60 dark:border-gray-400/60 transition-all duration-300 ease-in-out group-hover:border-blue-500/60 group-hover:text-blue-600 dark:group-hover:text-blue-400'>
               {source_name}
+              {typeName && ` · ${typeName}`}
             </span>
           </span>
         )}

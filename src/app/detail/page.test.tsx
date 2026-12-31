@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import { preparePlayback } from '@/lib/playback-preload';
@@ -10,8 +16,15 @@ jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(query),
 }));
 jest.mock('@/lib/playback-preload', () => ({
-  preparePlayback: jest.fn(() => ({
+  preparePlayback: jest.fn((query: string) => ({
     id: 'fixture',
+    query,
+    detail: jest
+      .requireActual('@/lib/playback-preload')
+      .loadPlaybackDetail(
+        new URLSearchParams(query),
+        new AbortController().signal
+      ),
     snapshot: {
       status: 'searching',
       sources: [],
@@ -97,6 +110,53 @@ it('allows immediate playback and retains source synopsis if Douban fails', asyn
   expect(await screen.findByText('源简介')).toBeInTheDocument();
   expect(await screen.findByText(/豆瓣资料暂时无法获取/)).toBeInTheDocument();
 });
+it('renders the introduction before loading optional photos and shares cancellation', async () => {
+  query = 'title=肖申克的救赎&douban_id=1292052';
+  let finish!: (value: unknown) => void;
+  (fetch as jest.Mock)
+    .mockResolvedValueOnce(
+      response({
+        subject: { ...subject, photos: [], kind: 'movie' },
+        candidates: [],
+      })
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+  const { unmount } = render(<DetailPage />);
+  expect(await screen.findByText('剧情简介内容')).toBeInTheDocument();
+  expect(screen.getByText('正在加载剧照…')).toBeInTheDocument();
+  const [metadata, gallery] = (fetch as jest.Mock).mock.calls;
+  expect(metadata[0]).toContain('photos=defer');
+  expect(gallery[0]).toBe(
+    '/api/douban/subject?id=1292052&kind=movie&photos=only'
+  );
+  expect(gallery[1].signal).toBe(metadata[1].signal);
+  await act(async () => finish(response({ photos: subject.photos })));
+  expect(await screen.findByAltText('肖申克的救赎剧照 1')).toBeInTheDocument();
+  unmount();
+  expect(gallery[1].signal.aborted).toBe(true);
+});
+
+it('keeps the summary and reviews available if the separate gallery fails', async () => {
+  query = 'title=肖申克的救赎';
+  (fetch as jest.Mock)
+    .mockResolvedValueOnce(
+      response({
+        subject: { ...subject, photos: [], kind: 'movie' },
+        candidates: [],
+      })
+    )
+    .mockRejectedValueOnce(new Error('network'));
+  render(<DetailPage />);
+  expect(await screen.findByText(/暂未获取到剧照/)).toBeInTheDocument();
+  expect(screen.getByText('剧情简介内容')).toBeInTheDocument();
+  expect(screen.getByText('短评组件')).toBeInTheDocument();
+  expect(screen.queryByText(/豆瓣资料暂时无法获取/)).toBeNull();
+});
 it('requires choosing an ambiguous film and carries the chosen Douban ID to playback', async () => {
   query = 'title=同名影片';
   (fetch as jest.Mock)
@@ -178,11 +238,30 @@ it('loads introduction and starts source detection without waiting for source de
     expect.objectContaining({ signal: expect.any(AbortSignal) })
   );
 });
+it('uses the shared detail for legacy source-only links', async () => {
+  query = 'source=fixture&id=101';
+  (fetch as jest.Mock)
+    .mockResolvedValueOnce(
+      response({ title: subject.title, year: subject.year })
+    )
+    .mockResolvedValueOnce(response({ subject, candidates: [] }));
+  render(<DetailPage />);
+  expect(await screen.findByText('剧情简介内容')).toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  const url = new URL(
+    (fetch as jest.Mock).mock.calls[1][0],
+    'https://example.test'
+  );
+  expect(url.searchParams.get('title')).toBe(subject.title);
+  expect(url.searchParams.get('year')).toBe(subject.year);
+});
 
 it('does not block playback when background probes cannot confirm a source', async () => {
   query = 'title=测试';
   (preparePlayback as jest.Mock).mockReturnValueOnce({
     id: 'unconfirmed',
+    query: new URLSearchParams(query).toString(),
+    detail: Promise.resolve(null),
     snapshot: {
       status: 'complete',
       sources: [],

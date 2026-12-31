@@ -30,7 +30,27 @@ export function findPlayRecord(
   identity: Identity
 ): PlayRecord | undefined {
   const key = playRecordIdentity(identity);
-  return Object.values(records)
-    .filter((record) => record.title && playRecordIdentity(record) === key)
-    .sort((a, b) => b.save_time - a.save_time)[0];
+  let latest: PlayRecord | undefined;
+  for (const record of Object.values(records)) {
+    if (
+      record.title &&
+      playRecordIdentity(record) === key &&
+      (!latest || record.save_time > latest.save_time)
+    )
+      latest = record;
+  }
+  return latest;
+}
+
+/** Build once for a favorites grid, where many titles share the same history. */
+export function indexPlayRecords(records: Record<string, PlayRecord>) {
+  const byTitle = new Map<string, PlayRecord>();
+  for (const record of Object.values(records)) {
+    if (!record.title) continue;
+    const key = playRecordIdentity(record);
+    const previous = byTitle.get(key);
+    if (!previous || record.save_time > previous.save_time)
+      byTitle.set(key, record);
+  }
+  return byTitle;
 }

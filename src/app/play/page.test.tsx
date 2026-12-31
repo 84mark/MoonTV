@@ -3,12 +3,15 @@ import type { ReactNode } from 'react';
 
 import { getAllPlayRecords, savePlayRecord } from '@/lib/db.client';
 import { rememberEpisode } from '@/lib/episode-progress';
-import { getPreparedPlayback } from '@/lib/playback-preload';
+import { getPreparedPlayback, preparePlayback } from '@/lib/playback-preload';
 import { getVideoResolutionFromM3u8 } from '@/lib/video-probe';
 
 import PlayPage from './page';
 
-jest.mock('@/lib/playback-preload', () => ({ getPreparedPlayback: jest.fn() }));
+jest.mock('@/lib/playback-preload', () => ({
+  ...jest.requireActual('@/lib/playback-preload'),
+  getPreparedPlayback: jest.fn(),
+}));
 
 let query = '';
 const mockPlayer = jest.fn();
@@ -101,7 +104,9 @@ beforeEach(() => {
   localStorage.clear();
   mockPlayer.mockClear();
   mockPlayers.length = 0;
-  (getPreparedPlayback as jest.Mock).mockReturnValue(null);
+  (getPreparedPlayback as jest.Mock).mockImplementation(
+    jest.requireActual('@/lib/playback-preload').getPreparedPlayback
+  );
   global.fetch = jest
     .fn()
     .mockResolvedValue({ ok: true, json: async () => ({ results: [a, b] }) });
@@ -275,6 +280,87 @@ it('shows the player frame immediately while discovery is still pending', async 
   render(<PlayPage />);
   expect(screen.getByLabelText('视频播放器')).toBeInTheDocument();
   expect(screen.queryByText(/正在检测第/)).toBeNull();
+});
+
+it('takes over both pending detail requests, starts the clicked episode, then adds fallback sources', async () => {
+  let finishDetail!: (value: unknown) => void;
+  let finishSearch!: (value: unknown) => void;
+  (fetch as jest.Mock).mockImplementation(
+    (url: string) =>
+      new Promise((resolve) => {
+        if (url.startsWith('/api/detail?')) finishDetail = resolve;
+        else finishSearch = resolve;
+      })
+  );
+  const initial = 'title=剧集&year=2026&source=a&id=1&prefer=true';
+  const session = preparePlayback(initial);
+  const leaveDetail = session.subscribe(jest.fn());
+  leaveDetail();
+  query = `${initial}&episode=3&preload=${session.id}`;
+  render(<PlayPage />);
+  await act(async () => {
+    finishDetail({ ok: true, json: async () => a });
+  });
+  await waitFor(() =>
+    expect(mockPlayer).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'a3' })
+    )
+  );
+  expect((fetch as jest.Mock).mock.calls[0][1].signal.aborted).toBe(false);
+  await act(async () => {
+    finishSearch({ ok: true, json: async () => ({ results: [b] }) });
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(
+    (getVideoResolutionFromM3u8 as jest.Mock).mock.calls.map(([url]) => url)
+  ).toEqual(['a3', 'b3']);
+  expect(mockPlayers[0].switch).toBeUndefined();
+  act(() => mockPlayers[0].handlers.get('video:error')?.(new Event('error')));
+  await waitFor(() => expect(mockPlayers[0].switch).toBe('b3'));
+});
+
+it('reuses a pending title search without waiting for measurements', async () => {
+  let finishSearch!: (value: unknown) => void;
+  (fetch as jest.Mock).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finishSearch = resolve;
+      })
+  );
+  (getVideoResolutionFromM3u8 as jest.Mock).mockImplementation(
+    () => new Promise(() => undefined)
+  );
+  const initial = 'title=剧集&year=2026';
+  const session = preparePlayback(initial);
+  query = `${initial}&episode=2&preload=${session.id}`;
+  render(<PlayPage />);
+  await act(async () => {
+    finishSearch({ ok: true, json: async () => ({ results: [a, b] }) });
+  });
+  await waitFor(() =>
+    expect(mockPlayer).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'a2' })
+    )
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('can take the exact requested source from search if its detail is still waiting', async () => {
+  (fetch as jest.Mock).mockImplementation((url: string) =>
+    url.startsWith('/api/detail?')
+      ? new Promise(() => undefined)
+      : Promise.resolve({ ok: true, json: async () => ({ results: [b, a] }) })
+  );
+  const initial = 'title=剧集&year=2026&source=a&id=1';
+  const session = preparePlayback(initial);
+  query = `${initial}&episode=2&preload=${session.id}`;
+  render(<PlayPage />);
+  await waitFor(() =>
+    expect(mockPlayer).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'a2' })
+    )
+  );
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it('starts a supplied source before the background search and probes finish', async () => {

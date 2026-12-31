@@ -100,6 +100,25 @@ export interface SearchResult {
   region?: string;
 }
 
+// The search grid only needs the episode count. Playback uses SearchResult.
+export type SearchSummary = Pick<
+  SearchResult,
+  | 'id'
+  | 'title'
+  | 'poster'
+  | 'source'
+  | 'source_name'
+  | 'year'
+  | 'type_name'
+  | 'douban_id'
+> & { episodeCount: number };
+
+export interface SearchBatch {
+  sourceIndex: number;
+  page: number;
+  results: SearchSummary[];
+}
+
 // 豆瓣数据结构
 export interface DoubanItem {
   id: string;

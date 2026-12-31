@@ -17,9 +17,11 @@ export async function GET(request: Request) {
   const title = (params.get('title') || '').trim();
   const year = params.get('year') || '';
   const preferredKind = params.get('kind') || '';
+  const photos = params.get('photos');
   const headers = { 'Cache-Control': 'private, max-age=300' };
   if (
     (preferredKind && !['movie', 'tv'].includes(preferredKind)) ||
+    (photos === 'only' && (!id || !preferredKind)) ||
     (id && !validDoubanId(id)) ||
     (!id && (!title || title.length > 200)) ||
     (year && !/^\d{4}$/.test(year))
@@ -29,6 +31,18 @@ export async function GET(request: Request) {
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   try {
+    if (photos === 'only') {
+      const data = await fetchDoubanRelated(
+        id,
+        preferredKind === 'tv' ? 'tv' : 'movie',
+        'photos',
+        'count=12&start=0&type=S'
+      );
+      return NextResponse.json(
+        { photos: parseDoubanPhotos(data) },
+        { headers }
+      );
+    }
     if (!id) {
       const suggestions = await fetchDoubanJson(
         `https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(
@@ -83,7 +97,7 @@ export async function GET(request: Request) {
     subject.kind = kind;
     // Missing photos must never hide the synopsis or prevent playback.
     try {
-      if (params.get('posterOnly') !== '1')
+      if (params.get('posterOnly') !== '1' && photos !== 'defer')
         subject.photos = parseDoubanPhotos(
           await fetchDoubanRelated(
             id,

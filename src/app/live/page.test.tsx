@@ -234,6 +234,33 @@ it('uses the client cache loader and requests an explicit refresh only on demand
   );
 });
 
+it('updates a running search on refresh and preserves recency order when filtering', async () => {
+  await openPage();
+  fireEvent.click(screen.getByRole('button', { name: '播放 DW English' }));
+  fireEvent.click(screen.getByRole('button', { name: '播放 浙江卫视' }));
+  fireEvent.click(screen.getByRole('button', { name: '最近观看' }));
+  const search = screen.getByRole('textbox', { name: '搜索频道' });
+  fireEvent.change(search, { target: { value: '  eNgLiSH  ' } });
+  expect(screen.queryByRole('button', { name: '播放 浙江卫视' })).toBeNull();
+  mockLoad.mockResolvedValue({
+    channels: [channels[0], { ...channels[1], languages: ['English'] }],
+    stale: false,
+    updatedAt: Date.now(),
+    source: 'subscription',
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '更新频道' }));
+  });
+  expect(
+    screen.getAllByRole('button', { name: /^播放 / })[0]
+  ).toHaveAccessibleName('播放 浙江卫视');
+  fireEvent.change(search, { target: { value: 'world:DW' } });
+  expect(screen.queryByRole('button', { name: '播放 浙江卫视' })).toBeNull();
+  expect(
+    screen.getByRole('button', { name: '播放 DW English' })
+  ).toBeInTheDocument();
+});
+
 it('keeps an active stream when a refreshed directory no longer includes it', async () => {
   await openPage();
   fireEvent.click(screen.getByRole('button', { name: '播放 浙江卫视' }));

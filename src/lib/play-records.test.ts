@@ -1,10 +1,18 @@
 import {
+  deleteFavorite,
   deletePlayRecord,
+  getAllFavorites,
   getAllPlayRecords,
   PlayRecord,
+  saveFavorite,
   savePlayRecord,
 } from './db.client';
-import { findPlayRecord, mergePlayRecords } from './play-records';
+import {
+  findPlayRecord,
+  indexPlayRecords,
+  mergePlayRecords,
+  playRecordIdentity,
+} from './play-records';
 
 const record: PlayRecord = {
   title: '玉簟秋',
@@ -18,6 +26,29 @@ const record: PlayRecord = {
   save_time: 100,
 };
 beforeEach(() => localStorage.clear());
+it('indexes the newest records across sources and keeps year and type distinct', () => {
+  const newer = { ...record, title: ' 玉 簟 秋 ', save_time: 200 };
+  const records = {
+    'a+1': record,
+    'b+1': newer,
+    'a+2': { ...record, year: '2025' },
+    'a+3': { ...record, total_episodes: 1 },
+  };
+  const index = indexPlayRecords(records);
+  expect(index.size).toBe(3);
+  expect(index.get(playRecordIdentity(record))).toBe(newer);
+  for (const value of Object.values(records))
+    expect(index.get(playRecordIdentity(value))).toBe(
+      findPlayRecord(records, value)
+    );
+});
+it('preserves overlapping local favorite edits without mutating prior snapshots', async () => {
+  await saveFavorite('a', '1', record);
+  const original = await getAllFavorites();
+  await Promise.all([saveFavorite('a', '2', record), deleteFavorite('a', '1')]);
+  expect(original).toEqual({ 'a+1': record });
+  expect(await getAllFavorites()).toEqual({ 'a+2': record });
+});
 it('merges old source-specific records on read and persists the newest complete record', async () => {
   const newest = {
     ...record,

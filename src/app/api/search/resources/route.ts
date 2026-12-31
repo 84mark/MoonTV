@@ -1,14 +1,20 @@
 import { NextResponse } from 'next/server';
 
-import { getAvailableApiSites, getCacheTime, sourceCacheHeaders } from '@/lib/config';
+import {
+  getAvailableApiSites,
+  getCacheTime,
+  getConfig,
+  sourceCacheHeaders,
+} from '@/lib/config';
 
 export const runtime = 'edge';
 
 // OrionTV 兼容接口
 export async function GET() {
   try {
-    const apiSites = await getAvailableApiSites();
-    const cacheTime = await getCacheTime();
+    const config = await getConfig();
+    const apiSites = await getAvailableApiSites(config);
+    const cacheTime = await getCacheTime(config);
 
     return NextResponse.json(apiSites, {
       headers: sourceCacheHeaders(cacheTime),

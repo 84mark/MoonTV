@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
 
-import { getAvailableApiSites, getCacheTime, sourceCacheHeaders } from '@/lib/config';
+import {
+  getAvailableApiSites,
+  getCacheTime,
+  getConfig,
+  sourceCacheHeaders,
+} from '@/lib/config';
 import { getDetailFromApi } from '@/lib/downstream';
 
 export const runtime = 'edge';
@@ -19,15 +24,16 @@ export async function GET(request: Request) {
   }
 
   try {
-    const apiSites = await getAvailableApiSites();
+    const config = await getConfig();
+    const apiSites = await getAvailableApiSites(config);
     const apiSite = apiSites.find((site) => site.key === sourceCode);
 
     if (!apiSite) {
       return NextResponse.json({ error: '无效的API来源' }, { status: 400 });
     }
 
-    const result = await getDetailFromApi(apiSite, id);
-    const cacheTime = await getCacheTime();
+    const result = await getDetailFromApi(apiSite, id, request.signal);
+    const cacheTime = await getCacheTime(config);
 
     return NextResponse.json(result, {
       headers: sourceCacheHeaders(cacheTime),

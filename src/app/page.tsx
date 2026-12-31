@@ -1,20 +1,22 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, react-hooks/exhaustive-deps, no-console */
+/* eslint-disable no-console */
 
 'use client';
 
 import { ChevronRight } from 'lucide-react';
 import Link from 'next/link';
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 
 // 客户端收藏 API
 import {
   clearAllFavorites,
+  Favorite,
   getAllFavorites,
   getAllPlayRecords,
+  PlayRecord,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { getDoubanCategories } from '@/lib/douban.client';
-import { findPlayRecord } from '@/lib/play-records';
+import { indexPlayRecords, playRecordIdentity } from '@/lib/play-records';
 import { DoubanItem } from '@/lib/types';
 
 import CapsuleSwitch from '@/components/CapsuleSwitch';
@@ -24,12 +26,75 @@ import ScrollableRow from '@/components/ScrollableRow';
 import { useSite } from '@/components/SiteProvider';
 import VideoCard from '@/components/VideoCard';
 
+function PopularSection({
+  title,
+  type,
+  items,
+}: {
+  title: string;
+  type: 'movie' | 'tv' | 'show';
+  items: DoubanItem[] | null;
+}) {
+  return (
+    <section className='mb-8'>
+      <div className='mb-4 flex items-center justify-between'>
+        <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+          {title}
+        </h2>
+        <Link
+          href={`/douban?type=${type}`}
+          className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+        >
+          查看更多
+          <ChevronRight className='w-4 h-4 ml-1' />
+        </Link>
+      </div>
+      <ScrollableRow>
+        {items === null ? (
+          Array.from({ length: 8 }, (_, index) => (
+            <div
+              key={index}
+              className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
+            >
+              <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
+                <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
+              </div>
+              <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
+            </div>
+          ))
+        ) : items.length === 0 ? (
+          <p className='py-4 text-sm text-gray-500'>暂无数据，请稍后再试。</p>
+        ) : (
+          items.map((item) => (
+            <div
+              key={item.id}
+              className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
+            >
+              <VideoCard
+                from='douban'
+                doubanType={type === 'movie' ? undefined : 'tv'}
+                type={type === 'movie' ? 'movie' : undefined}
+                title={item.title}
+                poster={item.poster}
+                douban_id={item.id}
+                rate={item.rate}
+                year={item.year}
+              />
+            </div>
+          ))
+        )}
+      </ScrollableRow>
+    </section>
+  );
+}
+
 function HomeClient() {
   const [activeTab, setActiveTab] = useState<'home' | 'favorites'>('home');
-  const [hotMovies, setHotMovies] = useState<DoubanItem[]>([]);
-  const [hotTvShows, setHotTvShows] = useState<DoubanItem[]>([]);
-  const [hotVarietyShows, setHotVarietyShows] = useState<DoubanItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [hotMovies, setHotMovies] = useState<DoubanItem[] | null>(null);
+  const [hotTvShows, setHotTvShows] = useState<DoubanItem[] | null>(null);
+  const [hotVarietyShows, setHotVarietyShows] = useState<DoubanItem[] | null>(
+    null
+  );
   const { announcement } = useSite();
 
   const [showAnnouncement, setShowAnnouncement] = useState(false);
@@ -46,19 +111,29 @@ function HomeClient() {
     }
   }, [announcement]);
 
-  // 收藏夹数据
-  type FavoriteItem = {
-    id: string;
-    source: string;
-    title: string;
-    poster: string;
-    episodes: number;
-    source_name: string;
-    currentEpisode?: number;
-    search_title?: string;
-  };
-
-  const [favoriteItems, setFavoriteItems] = useState<FavoriteItem[]>([]);
+  const [favorites, setFavorites] = useState<Record<string, Favorite>>({});
+  const [history, setHistory] = useState<Record<string, PlayRecord>>({});
+  const historyIndex = useMemo(() => indexPlayRecords(history), [history]);
+  const favoriteItems = useMemo(
+    () =>
+      Object.entries(favorites)
+        .sort(([, a], [, b]) => b.save_time - a.save_time)
+        .map(([key, fav]) => {
+          const plus = key.indexOf('+');
+          return {
+            source: key.slice(0, plus),
+            id: key.slice(plus + 1),
+            title: fav.title,
+            year: fav.year,
+            poster: fav.cover,
+            episodes: fav.total_episodes,
+            source_name: fav.source_name,
+            currentEpisode: historyIndex.get(playRecordIdentity(fav))?.index,
+            search_title: fav.search_title,
+          };
+        }),
+    [favorites, historyIndex]
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -76,76 +151,42 @@ function HomeClient() {
         update: setHotVarietyShows,
       },
     ] as const;
-    const fetchDoubanData = async () => {
-      setLoading(true);
-      for (const { params, update } of sections) {
-        if (controller.signal.aborted) return;
-        try {
-          const data = await getDoubanCategories(params, controller.signal);
-          if (!controller.signal.aborted && data.code === 200)
-            update(data.list);
-        } catch (error) {
+    // The client queues categories for rate limiting. Reveal each row as it settles.
+    sections.forEach(({ params, update }) => {
+      void getDoubanCategories(params, controller.signal)
+        .then((data) => {
           if (!controller.signal.aborted)
-            console.error('获取豆瓣数据失败:', error);
-        }
-      }
-      if (!controller.signal.aborted) setLoading(false);
-    };
-    void fetchDoubanData();
+            update(data.code === 200 ? data.list : []);
+        })
+        .catch((error) => {
+          if (controller.signal.aborted) return;
+          console.error('获取豆瓣数据失败:', error);
+          update([]);
+        });
+    });
     return () => controller.abort();
   }, []);
 
-  // 处理收藏数据更新的函数
-  const updateFavoriteItems = async (allFavorites: Record<string, any>) => {
-    const allPlayRecords = await getAllPlayRecords();
-
-    // 根据保存时间排序（从近到远）
-    const sorted = Object.entries(allFavorites)
-      .sort(([, a], [, b]) => b.save_time - a.save_time)
-      .map(([key, fav]) => {
-        const plusIndex = key.indexOf('+');
-        const source = key.slice(0, plusIndex);
-        const id = key.slice(plusIndex + 1);
-
-        // 查找对应的播放记录，获取当前集数
-        const playRecord = findPlayRecord(allPlayRecords, fav);
-        const currentEpisode = playRecord?.index;
-
-        return {
-          id,
-          source,
-          title: fav.title,
-          year: fav.year,
-          poster: fav.cover,
-          episodes: fav.total_episodes,
-          source_name: fav.source_name,
-          currentEpisode,
-          search_title: fav?.search_title,
-        } as FavoriteItem;
-      });
-    setFavoriteItems(sorted);
-  };
-
-  // 当切换到收藏夹时加载收藏数据
   useEffect(() => {
     if (activeTab !== 'favorites') return;
-
-    const loadFavorites = async () => {
-      const allFavorites = await getAllFavorites();
-      await updateFavoriteItems(allFavorites);
+    let active = true;
+    const unsubscribeFavorites = subscribeToDataUpdates<
+      Record<string, Favorite>
+    >('favoritesUpdated', setFavorites);
+    const unsubscribeHistory = subscribeToDataUpdates<
+      Record<string, PlayRecord>
+    >('playRecordsUpdated', setHistory);
+    void getAllFavorites().then((items) => {
+      if (active) setFavorites(items);
+    });
+    void getAllPlayRecords().then((items) => {
+      if (active) setHistory(items);
+    });
+    return () => {
+      active = false;
+      unsubscribeFavorites();
+      unsubscribeHistory();
     };
-
-    loadFavorites();
-
-    // 监听收藏更新事件
-    const unsubscribe = subscribeToDataUpdates(
-      'favoritesUpdated',
-      (newFavorites: Record<string, any>) => {
-        updateFavoriteItems(newFavorites);
-      }
-    );
-
-    return unsubscribe;
   }, [activeTab]);
 
   const handleCloseAnnouncement = (announcement: string) => {
@@ -181,7 +222,6 @@ function HomeClient() {
                     className='text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
                     onClick={async () => {
                       await clearAllFavorites();
-                      setFavoriteItems([]);
                     }}
                   >
                     清空
@@ -212,149 +252,13 @@ function HomeClient() {
               {/* 继续观看 */}
               <ContinueWatching />
 
-              {/* 热门电影 */}
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门电影
-                  </h2>
-                  <Link
-                    href='/douban?type=movie'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多
-                    <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? // 加载状态显示灰色占位数据
-                      Array.from({ length: 8 }).map((_, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : // 显示真实数据
-                      hotMovies.map((movie, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={movie.title}
-                            poster={movie.poster}
-                            douban_id={movie.id}
-                            rate={movie.rate}
-                            year={movie.year}
-                            type='movie'
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
-
-              {/* 热门剧集 */}
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门剧集
-                  </h2>
-                  <Link
-                    href='/douban?type=tv'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多
-                    <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? // 加载状态显示灰色占位数据
-                      Array.from({ length: 8 }).map((_, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : // 显示真实数据
-                      hotTvShows.map((show, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            doubanType='tv'
-                            title={show.title}
-                            poster={show.poster}
-                            douban_id={show.id}
-                            rate={show.rate}
-                            year={show.year}
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
-
-              {/* 热门综艺 */}
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门综艺
-                  </h2>
-                  <Link
-                    href='/douban?type=show'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多
-                    <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? // 加载状态显示灰色占位数据
-                      Array.from({ length: 8 }).map((_, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : // 显示真实数据
-                      hotVarietyShows.map((show, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[128px] w-32 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            doubanType='tv'
-                            title={show.title}
-                            poster={show.poster}
-                            douban_id={show.id}
-                            rate={show.rate}
-                            year={show.year}
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
+              <PopularSection type='movie' title='热门电影' items={hotMovies} />
+              <PopularSection type='tv' title='热门剧集' items={hotTvShows} />
+              <PopularSection
+                type='show'
+                title='热门综艺'
+                items={hotVarietyShows}
+              />
             </>
           )}
         </div>

@@ -1,9 +1,13 @@
 import { NextRequest } from 'next/server';
 
+import type { AdminConfig } from './admin.types';
 import { getAuthInfoFromCookie } from './auth';
 import { getConfig } from './config';
 
-export async function canManageSources(request: NextRequest): Promise<boolean> {
+export async function canManageSources(
+  request: NextRequest,
+  snapshot?: AdminConfig
+): Promise<boolean> {
   const auth = getAuthInfoFromCookie(request);
   if (!auth || !process.env.PASSWORD) return false;
   if (
@@ -14,7 +18,7 @@ export async function canManageSources(request: NextRequest): Promise<boolean> {
   // The existing middleware verifies the signed session before entering here.
   if (!auth.username || !auth.signature) return false;
   if (auth.username === process.env.USERNAME) return true;
-  const config = await getConfig();
+  const config = snapshot ?? (await getConfig());
   return config.UserConfig.Users.some(
     (user) =>
       user.username === auth.username && user.role === 'admin' && !user.banned

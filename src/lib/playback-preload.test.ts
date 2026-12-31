@@ -77,6 +77,27 @@ it('marks all-unmeasured results complete with no selected source and forces fre
   expect(retry.id).not.toBe(first.id);
   expect(getVideoResolutionFromM3u8).toHaveBeenCalledWith('a', { force: true });
 });
+it('aborts unclaimed search and source requests when leaving the detail page', async () => {
+  (fetch as jest.Mock).mockImplementation(() => new Promise(() => undefined));
+  const session = preparePlayback(query + '&source=a&id=1');
+  const unsubscribe = session.subscribe(jest.fn());
+  unsubscribe();
+  await flush();
+  expect(getPreparedPlayback(session.id)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [, init] of (fetch as jest.Mock).mock.calls)
+    expect(init.signal.aborted).toBe(true);
+});
+it('does not hand an unrelated pending search to an edited playback link', async () => {
+  const session = preparePlayback(query);
+  const controller = new AbortController();
+  const params = new URLSearchParams(query);
+  params.set('year', '1998');
+  expect(
+    getPreparedPlayback(session.id, { params, signal: controller.signal })
+  ).toBeNull();
+  await flush();
+});
 it('keeps normal playback available on a search error and distinguishes an empty successful search', async () => {
   (fetch as jest.Mock).mockRejectedValueOnce(new Error('network'));
   const failed = preparePlayback(query);
@@ -103,6 +124,7 @@ it('filters wrong years/titles and preserves a specifically selected source with
   expect(session.snapshot.selected?.source).toBe('a');
   expect(fetch).toHaveBeenLastCalledWith('/api/detail?source=a&id=1', {
     cache: 'no-store',
+    signal: expect.any(AbortSignal),
   });
 });
 

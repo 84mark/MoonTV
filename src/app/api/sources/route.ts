@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { getConfig } from '@/lib/config';
+import { getConfigSnapshot } from '@/lib/config';
 import runtimeConfig from '@/lib/runtime';
 import { canManageSources, isSameOrigin } from '@/lib/source-admin';
-import {
-  getSourceDatabase,
-  readSourceSettings,
-  saveSourceSettings,
-} from '@/lib/source-store';
+import { getSourceDatabase, saveSourceSettings } from '@/lib/source-store';
 import { normalizeSources, SOURCE_CATALOGS } from '@/lib/sources';
 
 export const runtime = 'edge';
@@ -15,11 +11,10 @@ const headers = { 'Cache-Control': 'no-store' };
 
 export async function GET(request: NextRequest) {
   try {
-    const shared = await readSourceSettings();
-    const config = await getConfig();
+    const { config, shared } = await getConfigSnapshot();
     return NextResponse.json(
       {
-        sources: shared?.sources || config.SourceConfig,
+        sources: config.SourceConfig,
         defaults: Object.entries(runtimeConfig.api_site).map(([key, site]) => ({
           ...site,
           key,
@@ -29,7 +24,7 @@ export async function GET(request: NextRequest) {
         configured: !!getSourceDatabase(),
         revision: shared?.revision || 0,
         updatedAt: shared?.updatedAt || null,
-        canManage: await canManageSources(request),
+        canManage: await canManageSources(request, config),
         sharedPasswordAccess:
           (process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage') ===
           'localstorage',

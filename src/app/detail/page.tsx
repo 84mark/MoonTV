@@ -9,7 +9,7 @@ import type { DoubanSubject } from '@/lib/douban-comments';
 import { validDoubanId } from '@/lib/douban-comments';
 import type { DoubanSubjectDetail } from '@/lib/douban-subject';
 import { getBuiltinImageProxyUrl } from '@/lib/image-proxy';
-import { kidsLanguage, kidsPlaybackMatches } from '@/lib/kids-resources';
+import { kidsLanguage } from '@/lib/kids-resources';
 import { browseReturn } from '@/lib/navigation';
 import type {
   PlaybackPreparation,
@@ -32,6 +32,7 @@ function DetailPageClient() {
   const [candidates, setCandidates] = useState<DoubanSubject[]>([]);
   const [chosenId, setChosenId] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadingPhotos, setLoadingPhotos] = useState(false);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [probeRetry, setProbeRetry] = useState(0);
@@ -45,48 +46,59 @@ function DetailPageClient() {
     const session = preparePlayback(query, probeRetry > 0);
     setPreparation(session);
     setPrepared(session.snapshot);
-    return session.subscribe(setPrepared);
+    setSource(null);
+    let active = true;
+    void session.detail.then((detail) => {
+      if (active) setSource(detail);
+    });
+    const unsubscribe = session.subscribe(setPrepared);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [query, probeRetry]);
 
   useEffect(() => {
     setChosenId('');
   }, [query]);
+  // Only old source-only links need a detail request to identify the film.
+  // Retesting sources should not reload the summary or gallery.
+  const needsTitle =
+    !title && !validDoubanId(chosenId || searchParams.get('douban_id') || '');
+  const fallbackRequest =
+    needsTitle && preparation?.query === query ? preparation.detail : null;
   useEffect(() => {
+    if (needsTitle && !fallbackRequest) return;
     const controller = new AbortController();
     setSubject(null);
-    setSource(null);
     setCandidates([]);
     setError('');
     setLoading(true);
+    setLoadingPhotos(false);
+    async function loadPhotos(id: string, kind: 'movie' | 'tv') {
+      const params = new URLSearchParams({ id, kind, photos: 'only' });
+      setLoadingPhotos(true);
+      try {
+        const response = await fetch(`/api/douban/subject?${params}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const { photos } = await response.json();
+        if (!controller.signal.aborted && Array.isArray(photos))
+          setSubject((current) =>
+            current?.id === id && current.kind === kind
+              ? { ...current, photos }
+              : current
+          );
+      } catch {
+        // The gallery is optional and must not hide an available synopsis.
+      } finally {
+        if (!controller.signal.aborted) setLoadingPhotos(false);
+      }
+    }
     async function load() {
       const params = new URLSearchParams(query);
-      const sourceId = params.get('id');
-      const sourceKey = params.get('source');
-      // Source details and metadata start together: a slow source must never
-      // hold up the introduction. Its synopsis remains a useful fallback.
-      const sourceRequest = (async (): Promise<SearchResult | null> => {
-        if (!sourceId || !sourceKey) return null;
-        try {
-          const response = await fetch(
-            `/api/detail?${new URLSearchParams({
-              id: sourceId,
-              source: sourceKey,
-            })}`,
-            { signal: controller.signal, cache: 'no-store' }
-          );
-          if (!response.ok) return null;
-          const detail: SearchResult = await response.json();
-          if (!detail || !kidsPlaybackMatches(params, detail)) return null;
-          if (!controller.signal.aborted) setSource(detail);
-          return detail;
-        } catch {
-          return null;
-        }
-      })();
-      const suppliedId = chosenId || params.get('douban_id') || '';
-      // Legacy source-only links need the source title before metadata lookup.
-      const fallback =
-        !title && !validDoubanId(suppliedId) ? await sourceRequest : null;
+      const fallback = fallbackRequest ? await fallbackRequest : null;
       if (controller.signal.aborted) return;
       const supplied =
         chosenId ||
@@ -94,6 +106,7 @@ function DetailPageClient() {
         String(fallback?.douban_id || '');
       const request = new URLSearchParams({
         title: title || fallback?.title || '',
+        photos: 'defer',
       });
       const contentKind = params.get('douban_type') || params.get('stype');
       if (contentKind === 'tv' || contentKind === 'movie')
@@ -118,6 +131,9 @@ function DetailPageClient() {
         if (!controller.signal.aborted) {
           setSubject(data.subject);
           setCandidates(data.candidates);
+          const item = data.subject;
+          if (item?.id && item.kind && !item.photos.length)
+            void loadPhotos(item.id, item.kind);
         }
       } catch (cause) {
         if (!controller.signal.aborted)
@@ -132,7 +148,7 @@ function DetailPageClient() {
     }
     void load();
     return () => controller.abort();
-  }, [query, title, year, chosenId, retry]);
+  }, [query, title, year, chosenId, retry, needsTitle, fallbackRequest]);
 
   const displayTitle = subject?.title || source?.title || title || '影片详情';
   const poster = subject?.poster
@@ -417,7 +433,9 @@ function DetailPageClient() {
               </div>
             ) : (
               <p className='text-sm text-gray-500'>
-                暂未获取到剧照，可前往豆瓣查看。
+                {loadingPhotos
+                  ? '正在加载剧照…'
+                  : '暂未获取到剧照，可前往豆瓣查看。'}
               </p>
             )}
           </section>

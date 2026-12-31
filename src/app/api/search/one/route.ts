@@ -38,7 +38,12 @@ export async function GET(request: Request) {
       );
     }
 
-    const results = await searchFromApi(targetSite, query, config.SiteConfig.SearchDownstreamMaxPage);
+    const results = await searchFromApi(
+      targetSite,
+      query,
+      config.SiteConfig.SearchDownstreamMaxPage,
+      request.signal
+    );
     let result = results.filter((r) => r.title === query);
     if (!config.SiteConfig.DisableYellowFilter) {
       result = result.filter((result) => {
@@ -46,7 +51,7 @@ export async function GET(request: Request) {
         return !yellowWords.some((word: string) => typeName.includes(word));
       });
     }
-    const cacheTime = await getCacheTime();
+    const cacheTime = await getCacheTime(config);
 
     if (result.length === 0) {
       return NextResponse.json(

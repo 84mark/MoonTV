@@ -1,6 +1,6 @@
 import { API_CONFIG, ApiSite, getConfig } from '@/lib/config';
 import { fetchSourceUrl, sourceApiUrl } from '@/lib/source-network';
-import { SearchResult } from '@/lib/types';
+import type { SearchBatch, SearchResult } from '@/lib/types';
 import { cleanHtmlTags } from '@/lib/utils';
 
 interface ApiSearchItem {
@@ -18,64 +18,191 @@ interface ApiSearchItem {
   type_name?: string;
 }
 
-function parseSearchItem(item: ApiSearchItem, apiSite: ApiSite): SearchResult {
-  let episodes: string[] = [];
-
-  // 使用正则表达式从 vod_play_url 提取 m3u8 链接
-  if (item.vod_play_url) {
-    const m3u8Regex = /\$(https?:\/\/[^"'\s#]+?\.m3u8(?:\?[^"'\s#]*)?)/g;
-    // 先用 $$$ 分割
-    const vod_play_url_array = item.vod_play_url.split('$$$');
-    // 对每个分片做匹配，取匹配到最多的作为结果
-    vod_play_url_array.forEach((url: string) => {
-      const matches = url.match(m3u8Regex) || [];
-      if (matches.length > episodes.length) {
-        episodes = matches;
-      }
-    });
+function episodeLinks(value = '') {
+  if (!value || typeof value !== 'string') return new Set<string>();
+  const pattern = /\$(https?:\/\/[^"'\s#]+?\.m3u8(?:\?[^"'\s#]*)?)/g;
+  let longest: string[] = [];
+  for (const line of value.split('$$$')) {
+    const links = line.match(pattern);
+    if (links && links.length > longest.length) longest = links;
   }
+  return new Set(longest);
+}
 
-  episodes = Array.from(new Set(episodes)).map((link: string) => {
-    link = link.substring(1); // 去掉开头的 $
-    const parenIndex = link.indexOf('(');
-    return parenIndex > 0 ? link.substring(0, parenIndex) : link;
-  });
-
+function metadata(item: ApiSearchItem, site: ApiSite) {
   return {
-    id: item.vod_id.toString(),
+    id: String(item.vod_id),
     title: item.vod_name.trim().replace(/\s+/g, ' '),
-    poster: item.vod_pic,
-    episodes,
-    source: apiSite.key,
-    source_name: apiSite.name,
-    class: item.vod_class,
-    year: item.vod_year ? item.vod_year.match(/\d{4}/)?.[0] || '' : 'unknown',
-    desc: cleanHtmlTags(item.vod_content || ''),
-    type_name: item.type_name,
+    poster: typeof item.vod_pic === 'string' ? item.vod_pic : '',
+    source: site.key,
+    source_name: site.name,
+    year: item.vod_year
+      ? String(item.vod_year).match(/\d{4}/)?.[0] || ''
+      : 'unknown',
+    type_name: typeof item.type_name === 'string' ? item.type_name : undefined,
     douban_id: item.vod_douban_id,
+  };
+}
+
+function parseSearchItem(item: ApiSearchItem, site: ApiSite): SearchResult {
+  const episodes = Array.from(episodeLinks(item.vod_play_url), (link) => {
+    const url = link.substring(1);
+    const end = url.indexOf('(');
+    return end > 0 ? url.substring(0, end) : url;
+  });
+  return {
+    ...metadata(item, site),
+    episodes,
+    class: item.vod_class,
+    desc: cleanHtmlTags(
+      typeof item.vod_content === 'string' ? item.vod_content : ''
+    ),
     language: item.vod_lang,
     region: item.vod_area,
   };
 }
 
-async function fetchSearchPage(url: string, signal?: AbortSignal) {
-  const controller = new AbortController();
+async function fetchSourceData<T>(
+  url: string,
+  options: {
+    headers: HeadersInit;
+    timeout: number;
+    signal?: AbortSignal;
+    controller?: AbortController;
+  },
+  read: (response: Response) => Promise<T>
+): Promise<T> {
+  const { signal, headers, timeout } = options;
+  if (signal?.aborted) throw new Error('Request cancelled');
+  const controller = options.controller ?? new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) abort();
-  const timer = setTimeout(abort, 8000);
+  const timer = setTimeout(abort, timeout);
   try {
-    if (controller.signal.aborted) throw new Error('Search cancelled');
     const response = await fetchSourceUrl(url, {
-      headers: API_CONFIG.search.headers,
+      headers,
       signal: controller.signal,
     });
-    if (!response.ok) return null;
-    return await response.json();
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`片源请求失败: ${response.status}`);
+    }
+    // The same timeout also covers consuming the body after headers arrive.
+    return await read(response);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+// Start the 20 built-in sources together without allowing all 80 follow-up
+// pages to fire at once. Custom catalogs share the same per-query limit.
+const PAGE_CONCURRENCY = 40;
+
+interface SearchOptions {
+  sites: ApiSite[];
+  query: string;
+  maxPages: number;
+  signal?: AbortSignal;
+  include?: (type: string) => boolean;
+  onBatch?: (batch: SearchBatch) => void;
+  onPageFailure?: () => void;
+}
+
+/** First pages have priority. All sources and later pages share one request budget. */
+export async function searchCatalog({
+  sites,
+  query,
+  maxPages,
+  signal,
+  include,
+  onBatch,
+  onPageFailure,
+}: SearchOptions): Promise<SearchResult[]> {
+  const queue = sites.map((_, sourceIndex) => ({ sourceIndex, page: 1 }));
+  const pages: SearchResult[][][] = sites.map(() => []);
+  let cursor = 0;
+  // Use one listener for the whole search, regardless of the number of pages.
+  const active = new Set<AbortController>();
+  const cancelPages = () => active.forEach((controller) => controller.abort());
+
+  async function load(
+    sourceIndex: number,
+    page: number,
+    controller: AbortController
+  ) {
+    const site = sites[sourceIndex];
+    const url = sourceApiUrl(site.api, {
+      ac: 'videolist',
+      wd: query,
+      ...(page > 1 ? { pg: String(page) } : {}),
+    });
+    const data = await fetchSourceData(
+      url,
+      { controller, headers: API_CONFIG.search.headers, timeout: 8000 },
+      (response) => response.json()
+    );
+    if (signal?.aborted) return;
+    if (!Array.isArray(data?.list)) throw new Error('无效的片源搜索结果');
+    if (!data.list.length) return;
+    if (page === 1) {
+      const count = Math.min(Number(data.pagecount) || 1, maxPages, 50);
+      for (let next = 2; next <= count; next++)
+        queue.push({ sourceIndex, page: next });
+    }
+    const items = (data.list as ApiSearchItem[]).filter(
+      (item) =>
+        item?.vod_id != null &&
+        typeof item.vod_name === 'string' &&
+        (!include || include(String(item.type_name || '')))
+    );
+    if (onBatch) {
+      if (items.length)
+        onBatch({
+          sourceIndex,
+          page,
+          results: items.map((item) => ({
+            ...metadata(item, site),
+            episodeCount: episodeLinks(item.vod_play_url).size,
+          })),
+        });
+    } else {
+      pages[sourceIndex][page - 1] = items.map((item) =>
+        parseSearchItem(item, site)
+      );
+    }
+  }
+
+  await new Promise<void>((resolve) => {
+    function pump() {
+      while (
+        !signal?.aborted &&
+        cursor < queue.length &&
+        active.size < PAGE_CONCURRENCY
+      ) {
+        const { sourceIndex, page } = queue[cursor++];
+        const controller = new AbortController();
+        active.add(controller);
+        void load(sourceIndex, page, controller)
+          .catch(() => {
+            // Keep the other pages, but avoid caching partial results.
+            if (!signal?.aborted) onPageFailure?.();
+          })
+          .finally(() => {
+            active.delete(controller);
+            pump();
+          });
+      }
+      if (!active.size) {
+        signal?.removeEventListener('abort', cancelPages);
+        resolve();
+      }
+    }
+    signal?.addEventListener('abort', cancelPages, { once: true });
+    pump();
+  });
+  // Compatibility clients expect configured source order followed by page order.
+  return pages.flat(2);
 }
 
 export async function searchFromApi(
@@ -84,48 +211,10 @@ export async function searchFromApi(
   maxSearchPages?: number,
   signal?: AbortSignal
 ): Promise<SearchResult[]> {
-  try {
-    const data = await fetchSearchPage(
-      sourceApiUrl(apiSite.api, { ac: 'videolist', wd: query }),
-      signal
-    );
-    if (!data || !Array.isArray(data.list) || !data.list.length) return [];
-    const results = data.list.map((item: ApiSearchItem) =>
-      parseSearchItem(item, apiSite)
-    );
-    const maxPages =
-      maxSearchPages ?? (await getConfig()).SiteConfig.SearchDownstreamMaxPage;
-    const pagesToFetch = Math.min((data.pagecount || 1) - 1, maxPages - 1);
-    const additionalPages: Promise<SearchResult[]>[] = [];
-    for (let page = 2; page <= pagesToFetch + 1 && !signal?.aborted; page++) {
-      additionalPages.push(
-        (async () => {
-          try {
-            const pageData = await fetchSearchPage(
-              sourceApiUrl(apiSite.api, {
-                ac: 'videolist',
-                wd: query,
-                pg: String(page),
-              }),
-              signal
-            );
-            return Array.isArray(pageData?.list)
-              ? pageData.list.map((item: ApiSearchItem) =>
-                  parseSearchItem(item, apiSite)
-                )
-              : [];
-          } catch {
-            return [];
-          }
-        })()
-      );
-    }
-    for (const page of await Promise.all(additionalPages))
-      results.push(...page);
-    return results;
-  } catch {
-    return [];
-  }
+  if (signal?.aborted) return [];
+  const maxPages =
+    maxSearchPages ?? (await getConfig()).SiteConfig.SearchDownstreamMaxPage;
+  return searchCatalog({ sites: [apiSite], query, maxPages, signal });
 }
 
 // 匹配 m3u8 链接的正则
@@ -133,29 +222,20 @@ const M3U8_PATTERN = /(https?:\/\/[^"'\s]+?\.m3u8)/g;
 
 export async function getDetailFromApi(
   apiSite: ApiSite,
-  id: string
+  id: string,
+  signal?: AbortSignal
 ): Promise<SearchResult> {
   if (apiSite.detail) {
-    return handleSpecialSourceDetail(id, apiSite);
+    return handleSpecialSourceDetail(id, apiSite, signal);
   }
 
   const detailUrl = sourceApiUrl(apiSite.api, { ac: 'videolist', ids: id });
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-  const response = await fetchSourceUrl(detailUrl, {
-    headers: API_CONFIG.detail.headers,
-    signal: controller.signal,
-  });
-
-  clearTimeout(timeoutId);
-
-  if (!response.ok) {
-    throw new Error(`详情请求失败: ${response.status}`);
-  }
-
-  const data = await response.json();
+  const data = await fetchSourceData(
+    detailUrl,
+    { signal, headers: API_CONFIG.detail.headers, timeout: 10000 },
+    (response) => response.json()
+  );
 
   if (
     !data ||
@@ -202,7 +282,7 @@ export async function getDetailFromApi(
     source_name: apiSite.name,
     class: videoDetail.vod_class,
     year: videoDetail.vod_year
-      ? videoDetail.vod_year.match(/\d{4}/)?.[0] || ''
+      ? String(videoDetail.vod_year).match(/\d{4}/)?.[0] || ''
       : 'unknown',
     desc: cleanHtmlTags(videoDetail.vod_content),
     type_name: videoDetail.type_name,
@@ -214,25 +294,16 @@ export async function getDetailFromApi(
 
 async function handleSpecialSourceDetail(
   id: string,
-  apiSite: ApiSite
+  apiSite: ApiSite,
+  signal?: AbortSignal
 ): Promise<SearchResult> {
   const detailUrl = `${apiSite.detail}/index.php/vod/detail/id/${id}.html`;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-  const response = await fetchSourceUrl(detailUrl, {
-    headers: API_CONFIG.detail.headers,
-    signal: controller.signal,
-  });
-
-  clearTimeout(timeoutId);
-
-  if (!response.ok) {
-    throw new Error(`详情页请求失败: ${response.status}`);
-  }
-
-  const html = await response.text();
+  const html = await fetchSourceData(
+    detailUrl,
+    { signal, headers: API_CONFIG.detail.headers, timeout: 10000 },
+    (response) => response.text()
+  );
   let matches: string[] = [];
 
   if (apiSite.key === 'ffzy') {

@@ -83,23 +83,30 @@ export class UpstashRedisStorage implements IStorage {
     await withRetry(() => this.client.set(this.prKey(userName, key), record));
   }
 
+  // Bound each response while avoiding one round trip per item.
+  private async getCollection<T>(prefix: string): Promise<Record<string, T>> {
+    const keys = await withRetry(() => this.client.keys(`${prefix}*`));
+    const result: Record<string, T> = {};
+    const batchSize = 256;
+    for (let i = 0; i < keys.length; i += batchSize) {
+      const batch = keys.slice(i, i + batchSize);
+      const values = await withRetry(() =>
+        this.client.mget<(T | null)[]>(batch)
+      );
+      batch.forEach((key, index) => {
+        const value = values[index];
+        // A key may have disappeared between KEYS and MGET.
+        if (value != null && key.startsWith(prefix))
+          result[key.slice(prefix.length)] = value;
+      });
+    }
+    return result;
+  }
+
   async getAllPlayRecords(
     userName: string
   ): Promise<Record<string, PlayRecord>> {
-    const pattern = `u:${userName}:pr:*`;
-    const keys: string[] = await withRetry(() => this.client.keys(pattern));
-    if (keys.length === 0) return {};
-
-    const result: Record<string, PlayRecord> = {};
-    for (const fullKey of keys) {
-      const value = await withRetry(() => this.client.get(fullKey));
-      if (value) {
-        // 截取 source+id 部分
-        const keyPart = ensureString(fullKey.replace(`u:${userName}:pr:`, ''));
-        result[keyPart] = value as PlayRecord;
-      }
-    }
-    return result;
+    return this.getCollection<PlayRecord>(this.prKey(userName, ''));
   }
 
   async deletePlayRecord(userName: string, key: string): Promise<void> {
@@ -129,19 +136,7 @@ export class UpstashRedisStorage implements IStorage {
   }
 
   async getAllFavorites(userName: string): Promise<Record<string, Favorite>> {
-    const pattern = `u:${userName}:fav:*`;
-    const keys: string[] = await withRetry(() => this.client.keys(pattern));
-    if (keys.length === 0) return {};
-
-    const result: Record<string, Favorite> = {};
-    for (const fullKey of keys) {
-      const value = await withRetry(() => this.client.get(fullKey));
-      if (value) {
-        const keyPart = ensureString(fullKey.replace(`u:${userName}:fav:`, ''));
-        result[keyPart] = value as Favorite;
-      }
-    }
-    return result;
+    return this.getCollection<Favorite>(this.favKey(userName, ''));
   }
 
   async deleteFavorite(userName: string, key: string): Promise<void> {
@@ -317,31 +312,7 @@ export class UpstashRedisStorage implements IStorage {
   async getAllSkipConfigs(
     userName: string
   ): Promise<{ [key: string]: SkipConfig }> {
-    const pattern = `u:${userName}:skip:*`;
-    const keys = await withRetry(() => this.client.keys(pattern));
-
-    if (keys.length === 0) {
-      return {};
-    }
-
-    const configs: { [key: string]: SkipConfig } = {};
-
-    // 批量获取所有配置
-    const values = await withRetry(() => this.client.mget(keys));
-
-    keys.forEach((key, index) => {
-      const value = values[index];
-      if (value) {
-        // 从key中提取source+id
-        const match = key.match(/^u:.+?:skip:(.+)$/);
-        if (match) {
-          const sourceAndId = match[1];
-          configs[sourceAndId] = value as SkipConfig;
-        }
-      }
-    });
-
-    return configs;
+    return this.getCollection<SkipConfig>(`u:${userName}:skip:`);
   }
 }
 

@@ -386,10 +386,17 @@ async function getBaseConfig(): Promise<AdminConfig> {
   return cachedConfig;
 }
 
+export async function getConfigSnapshot() {
+  const [base, shared] = await Promise.all([
+    getBaseConfig(),
+    readSourceSettings(),
+  ]);
+  const config = shared ? { ...base, SourceConfig: shared.sources } : base;
+  return { config, shared };
+}
+
 export async function getConfig(): Promise<AdminConfig> {
-  const config = await getBaseConfig();
-  const shared = await readSourceSettings();
-  return shared ? { ...config, SourceConfig: shared.sources } : config;
+  return (await getConfigSnapshot()).config;
 }
 
 export async function resetConfig() {
@@ -485,8 +492,8 @@ export async function resetConfig() {
   cachedConfig.CustomCategories = adminConfig.CustomCategories;
 }
 
-export async function getCacheTime(): Promise<number> {
-  const config = await getConfig();
+export async function getCacheTime(snapshot?: AdminConfig): Promise<number> {
+  const config = snapshot ?? (await getBaseConfig());
   return config.SiteConfig.SiteInterfaceCacheTime || 7200;
 }
 
@@ -500,8 +507,10 @@ export function sourceCacheHeaders(cacheTime: number): Record<string, string> {
       };
 }
 
-export async function getAvailableApiSites(): Promise<ApiSite[]> {
-  const config = await getConfig();
+export async function getAvailableApiSites(
+  snapshot?: AdminConfig
+): Promise<ApiSite[]> {
+  const config = snapshot ?? (await getConfig());
   return config.SourceConfig.filter((s) => !s.disabled).map((s) => ({
     key: s.key,
     name: s.name,

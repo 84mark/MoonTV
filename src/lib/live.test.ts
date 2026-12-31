@@ -8,6 +8,18 @@ import {
   seededLiveChannels,
 } from './live';
 
+it('sorts channel numbers naturally across merged sources', () => {
+  const channels = mergeLiveChannels(
+    ['10', '1', '2'].map((id) => ({
+      id,
+      name: `频道${id}`,
+      category: '新闻',
+      urls: [],
+    }))
+  );
+  expect(channels.map((channel) => channel.id)).toEqual(['1', '2', '10']);
+});
+
 it('groups quality variants into one channel, deduplicates URLs, and excludes insecure or malformed streams', () => {
   const channels = parseLiveM3u(
     `#EXTM3U

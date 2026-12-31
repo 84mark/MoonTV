@@ -1,12 +1,14 @@
-import DetailPage from './page';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
+
 import type {
   PlaybackPreparation,
   PlaybackPreparationState,
 } from '@/lib/playback-preload';
 import { preparePlayback } from '@/lib/playback-preload';
 import type { SearchResult } from '@/lib/types';
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import type { ReactNode } from 'react';
+
+import DetailPage from './page';
 
 jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams('title=电影&year=2026'),
@@ -38,6 +40,9 @@ beforeEach(() => {
   });
   session = {
     id: 'handoff',
+    query: new URLSearchParams('title=电影&year=2026').toString(),
+    detail: Promise.resolve(null),
+    search: Promise.resolve([]),
     createdAt: 0,
     snapshot: {
       status: 'searching',
